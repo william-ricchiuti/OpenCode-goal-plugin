@@ -1,7 +1,7 @@
 {
   "name": "opencode-goal-plugin",
   "version": "0.11.4",
-  "description": "Durable, guarded goal workflows for OpenCode.",
+  "description": "Durable, guarded goal workflows for OpenCode. Maintenance mode: OpenCode 2.2.1+ ships a built-in /goal; this plugin remains for evidence-gated completion, multi-goal sequences and run limits.",
   "type": "module",
   "main": "./src/goal-plugin.js",
   "types": "./index.d.ts",

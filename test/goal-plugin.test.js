@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises"
 import fsModule, { promises as fsPromises } from "node:fs"
 import { syncBuiltinESMExports } from "node:module"
 import { homedir, tmpdir } from "node:os"
@@ -7200,11 +7200,17 @@ test("appendLedgerLine rejects a symlink without modifying or chmodding its targ
   const target = join(dir, "victim.txt")
   const ledger = join(dir, "state.ledger.jsonl")
   try {
-    await writeFile(target, "ORIGINAL\n", { mode: 0o644 })
+    await writeFile(target, "ORIGINAL\n")
+    // writeFile's mode is filtered by the process umask; chmod is not. Pin the
+    // target to a mode that differs from the ledger's 0o600 so a stray
+    // fchmod through the symlink would be visible under any umask.
+    await chmod(target, 0o644)
+    const modeBefore = (await stat(target)).mode & 0o777
+    assert.equal(modeBefore, 0o644)
     await symlink(target, ledger)
     assert.equal(appendLedgerLine(ledger, { type: "set", detail: "secret" }), false)
     assert.equal(await readFile(target, "utf8"), "ORIGINAL\n")
-    assert.equal((await stat(target)).mode & 0o777, 0o644)
+    assert.equal((await stat(target)).mode & 0o777, modeBefore)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
