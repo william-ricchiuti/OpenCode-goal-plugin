@@ -534,11 +534,10 @@ function goalStatusIcon(goal) {
 // One-line goal status for the session title, e.g.
 // "▶ ship the release · 3/10 · 2m · 45k/200k".
 function buildSessionTitle(goal, now = Date.now()) {
-  const elapsedMs = Math.max(0, (goal.pausedAt || now) - goal.startedAt)
   return [
     `${goalStatusIcon(goal)} ${summarizeText(goal.condition, SESSION_TITLE_OBJECTIVE_LIMIT)}`,
     `${goal.turnCount}/${goal.options.maxTurns}`,
-    formatCompactDuration(elapsedMs),
+    formatCompactDuration(goalElapsedMs(goal, now)),
     `${formatCompactTokens(goal.totalTokens)}/${formatCompactTokens(goal.options.maxTokens)}`,
   ].join(" · ")
 }
@@ -889,7 +888,7 @@ function formatStatus(
   commandName = "goal",
   completionAuditLabel = "evidence gate only (independent verifier off)",
 ) {
-  const elapsed = Math.round((Date.now() - goal.startedAt) / 1000)
+  const elapsed = Math.round(goalElapsedMs(goal) / 1000)
   const lastProgress =
     goal.lastProgressAt > 0
       ? `${Math.round((Date.now() - goal.lastProgressAt) / 1000)}s ago`
@@ -974,7 +973,7 @@ function goalIsBlocked(text) {
 
 function stopReason(goal) {
   if (goal.turnCount >= goal.options.maxTurns) return `max turns reached (${goal.options.maxTurns})`
-  if (Date.now() - goal.startedAt >= goal.options.maxDurationMs) {
+  if (goalElapsedMs(goal) >= goal.options.maxDurationMs) {
     return `max duration reached (${Math.round(goal.options.maxDurationMs / 1000)}s)`
   }
   if (goal.totalTokens >= goal.options.maxTokens) return `max context tokens reached (${goal.options.maxTokens.toLocaleString()})`
@@ -1046,6 +1045,26 @@ function removeSessionGoal(sessionID, goalId) {
 function focusGoal(sessionID, goal) {
   goalStates.set(sessionID, goal)
   markSessionMutation(sessionID)
+}
+
+// Time charged to the goal's current budget window. A stopped goal's clock does
+// not run, so this freezes at the moment it stopped.
+function goalElapsedMs(goal, now = Date.now()) {
+  return Math.max(0, (goal.pausedAt || now) - goal.startedAt)
+}
+
+// The last moment a persisted goal is known to have been running. Used for a
+// goal loaded without a recorded stop time (a crash, or state from 0.11.4 and
+// earlier), so that the time OpenCode was closed is not charged to its budget.
+function lastKnownActivity(goal, now = Date.now()) {
+  const latest = Math.max(
+    toNonNegativeInteger(goal.startedAt),
+    toNonNegativeInteger(goal.lastContinueAt),
+    toNonNegativeInteger(goal.lastProgressAt),
+    toNonNegativeInteger(goal.lastCheckpoint?.timestamp),
+    toNonNegativeInteger(goal.history?.at(-1)?.timestamp),
+  )
+  return Math.min(latest, now)
 }
 
 function pauseGoalClock(goal, timestamp = Date.now()) {
@@ -1282,6 +1301,7 @@ function restoreAfterTerminalPersistenceFailure(
   }
   if (ordered) sessionOrdered.add(sessionID)
   goal.stopped = true
+  pauseGoalClock(goal)
   goal.stopReason = "terminal persistence failed"
   goal.lastStatus = "Terminal state could not be persisted. Goal kept paused; fix storage and retry."
   registerSessionGoal(goal)
@@ -1742,6 +1762,7 @@ function deserializeGoal(goal) {
     lastCheckpoint: goal?.lastCheckpoint || null,
   }
 
+  if (!hydrated.pausedAt) hydrated.pausedAt = lastKnownActivity(hydrated)
   if (!hydrated.stopped) {
     hydrated.stopped = true
     hydrated.stopReason = "recovered after restart"
@@ -1938,6 +1959,7 @@ async function reconcileLoadedStateWithLedger(persistenceOptions, client, onlySe
       )
       if (!reason) continue
       goal.stopped = true
+      pauseGoalClock(goal)
       goal.stopReason = "blocked"
       goal.blockedReason = reason
       goal.lastStatus = "Recovered blocked goal state from the lifecycle ledger after the saved snapshot lagged behind."
@@ -3528,6 +3550,7 @@ function buildAgentToolHandlers({
           if (!verdict || verdict.approved !== true) {
             const reason = (verdict && verdict.reason) || "completion not substantiated"
             goal.stopped = true
+            pauseGoalClock(goal)
             goal.stopReason = "audit rejected"
             goal.lastStatus = `Completion audit rejected: ${summarizeText(reason, 200)}. Address it, then run /${commandName} resume.`
             pushHistory(goal, "audit-rejected", `Agent tool completion audit rejected: ${summarizeText(reason, 300)}`)
@@ -3649,6 +3672,7 @@ function buildAgentToolHandlers({
         }
         goal.blockedReason = blockerText
         goal.stopped = true
+        pauseGoalClock(goal)
         goal.stopReason = "blocked"
         goal.lastStatus = "Assistant reported blocked."
         const ledgerDurable = pushHistory(goal, "blocked", goal.blockedReason)
@@ -3696,6 +3720,7 @@ function buildAgentToolHandlers({
           messages.push("Goal is already paused.")
         } else {
           goal.stopped = true
+          pauseGoalClock(goal)
           goal.stopReason = "paused"
           goal.lastStatus = "Goal paused."
           pushHistory(goal, "paused", "Paused via agent tool.")
@@ -4733,6 +4758,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
     clearDeferredChildren(sessionID)
     childDeferralNotices.delete(childDeferralKey(sessionID, goal))
     goal.stopped = true
+    pauseGoalClock(goal)
     goal.stopReason = reason
     goal.lastStatus = `${status} Run /${commandName} resume to continue.`
     goal.continuationClaim = null
@@ -5063,6 +5089,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
     if (!claimPersisted && persistenceOptions.persistState) {
       goal.continuationClaim = null
       goal.stopped = true
+      pauseGoalClock(goal)
       goal.stopReason = "continuation claim persistence failed"
       goal.lastStatus = `Auto-continue paused because its source-turn claim could not be persisted. Run /${commandName} resume after fixing storage.`
       pushHistory(goal, "paused", "Paused because the durable continuation source claim could not be persisted.")
@@ -5394,6 +5421,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         }
         currentRuntime().continuationControllers.get(sessionID)?.abort()
         goal.stopped = true
+        pauseGoalClock(goal)
         goal.stopReason = "paused"
         goal.lastStatus = "Goal paused."
         goal.continuationClaim = null
@@ -5475,6 +5503,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         // token, and time budget plus history, but clear soft-stop state so the
         // revised goal can continue. A goal that hit a hard limit will re-pause
         // on the next idle (use /goal resume for a fresh budget window).
+        resumeGoalClock(goal)
         goal.stopped = false
         goal.stopReason = ""
         goal.blockedReason = ""
@@ -6282,6 +6311,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
               if (!verdict || verdict.approved !== true) {
                 const reason = (verdict && verdict.reason) || "completion not substantiated"
                 auditedGoal.stopped = true
+                pauseGoalClock(auditedGoal)
                 auditedGoal.stopReason = "audit rejected"
                 auditedGoal.lastStatus = `Completion audit rejected: ${summarizeText(reason, 200)}. Address it, then run /${commandName} resume.`
                 pushHistory(auditedGoal, "audit-rejected", `Completion audit rejected: ${summarizeText(reason, 300)}`)
@@ -6418,6 +6448,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
             blockedGoal.blockedReason = reason
             blockedGoal.lastStatus = "Assistant reported blocked."
             blockedGoal.stopped = true
+            pauseGoalClock(blockedGoal)
             blockedGoal.stopReason = "blocked"
             const ledgerDurable = pushHistory(blockedGoal, "blocked", reason)
             const durable = await persistTerminalState(sessionID, "blocked", ledgerDurable)
@@ -6484,6 +6515,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
               claimedGoal.continuationClaim?.sourceAssistantMessageID || ""
             claimedGoal.budgetWrapupSent = true
             claimedGoal.stopped = true
+            pauseGoalClock(claimedGoal)
             claimedGoal.stopReason = limitReason
             claimedGoal.lastStatus = `${limitReason}; requested final handoff.`
             pushHistory(claimedGoal, "limit", `${limitReason}; requested a final handoff.`)
@@ -6520,6 +6552,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
             }
           } else {
             activeGoalAfterMessages.stopped = true
+            pauseGoalClock(activeGoalAfterMessages)
             activeGoalAfterMessages.stopReason = limitReason
             activeGoalAfterMessages.lastStatus = limitReason
             pushHistory(activeGoalAfterMessages, "limit", limitReason)
@@ -6585,6 +6618,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
               activeGoalAfterMessages.formatFailures += 1
             }
             activeGoalAfterMessages.stopped = true
+            pauseGoalClock(activeGoalAfterMessages)
             activeGoalAfterMessages.stopReason = "no progress"
             activeGoalAfterMessages.lastStatus = `Goal auto-continue paused after ${activeGoalAfterMessages.noProgressTurns} low-progress turn(s); the latest turn produced ${latestOutputTokens} output token(s). Run /${commandName} resume to continue.`
             pushHistory(
@@ -6644,6 +6678,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
             activeGoalAfterMessages.options.noToolCallTurnsBeforePause
           ) {
             activeGoalAfterMessages.stopped = true
+            pauseGoalClock(activeGoalAfterMessages)
             activeGoalAfterMessages.stopReason = "no tool calls"
             activeGoalAfterMessages.lastStatus = `Goal auto-continue paused after ${activeGoalAfterMessages.noToolCallTurns} continuation turn(s) with no tool calls (possible self-chat loop). Run /${commandName} resume to continue.`
             pushHistory(
@@ -6705,6 +6740,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         if (budgetWrapup) {
           activeGoalBeforePrompt.budgetWrapupSent = true
           activeGoalBeforePrompt.stopped = true
+          pauseGoalClock(activeGoalBeforePrompt)
           activeGoalBeforePrompt.stopReason = "budget wrap-up requested"
           activeGoalBeforePrompt.lastStatus = "Budget threshold reached; requested final handoff."
           // Persist before sending the wrapup prompt so that a crash during
@@ -6751,6 +6787,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           // resume resets the counter via resetGoalBudget.
           if (activeGoalBeforePrompt.formatFailures >= activeGoalBeforePrompt.options.maxPromptFailures) {
             activeGoalBeforePrompt.stopped = true
+            pauseGoalClock(activeGoalBeforePrompt)
             activeGoalBeforePrompt.stopReason = "format validation failures"
             activeGoalBeforePrompt.lastStatus = `Paused after ${activeGoalBeforePrompt.formatFailures} consecutive format-validation failure(s) (missing [goal:evidence] or concrete blocker). Run /${commandName} resume to retry.`
             pushHistory(
@@ -6806,6 +6843,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
             pushHistory(activeGoalAfterPrompt, "error", message)
             if (activeGoalAfterPrompt.promptFailures >= activeGoalAfterPrompt.options.maxPromptFailures) {
               activeGoalAfterPrompt.stopped = true
+              pauseGoalClock(activeGoalAfterPrompt)
               activeGoalAfterPrompt.stopReason = "auto-continue failures"
               activeGoalAfterPrompt.lastStatus = `${message}; paused after ${activeGoalAfterPrompt.promptFailures} failure(s). Run /${commandName} resume to retry.`
               promptFailurePausedGoal = activeGoalAfterPrompt
@@ -6861,6 +6899,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           pushHistory(activeGoalAfterError, "error", message)
           if (activeGoalAfterError.promptFailures >= activeGoalAfterError.options.maxPromptFailures) {
             activeGoalAfterError.stopped = true
+            pauseGoalClock(activeGoalAfterError)
             activeGoalAfterError.stopReason = "auto-continue failures"
             activeGoalAfterError.lastStatus = `${message}; paused after ${activeGoalAfterError.promptFailures} failure(s). Run /${commandName} resume to retry.`
           }

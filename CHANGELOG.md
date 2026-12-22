@@ -4,6 +4,7 @@
 
 - Stop pausing goals that are using tools. The no-tool-call and no-progress checks looked only at the last assistant message, but OpenCode writes one message per model step and a turn normally ends on a text-only step, so with default settings a goal that edited files and ran tests every turn could pause after two auto-continues with `no tool calls`. Both checks now look at every assistant message since the message that started the turn. Goals that only talk still pause.
 - Deliver the goal reminder in the system prompt on OpenCode 1. The plugin replaced the `system` array that `experimental.chat.system.transform` receives, and OpenCode 1 keeps its own reference to that array, so neither the active-goal block nor the "this goal is paused" block ever reached the model there. The array is now edited in place. The docs blamed this on OpenCode 1.17.15 and 1.18.10 not calling the hook; they do call it. OpenCode 2 was not affected.
+- Stop the goal's clock whenever it stops, not only when it is queued, backgrounded or held for Plan. `/goal pause`, limit and stall pauses, blockers, provider errors and recovery after a restart kept charging wall-clock time, so `/goal edit` after a long pause could end the goal at once with `max duration reached`, and the session title of a paused goal kept counting although the README says it freezes. Time while OpenCode was closed is no longer charged either.
 
 ## 0.11.4 — 2026-10-30
 
