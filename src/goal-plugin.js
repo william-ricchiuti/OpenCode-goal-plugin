@@ -6936,18 +6936,16 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
             "</opencode_goal_plugin>",
           ].join("\n")
 
-      if (systemBlocks.length === 0) {
-        output.system = [goalBlock]
-        return
-      }
-
-      const mergedFirstBlock = appendGoalToSystemBlock(systemBlocks[0], goalBlock)
+      const mergedFirstBlock = systemBlocks.length > 0 && appendGoalToSystemBlock(systemBlocks[0], goalBlock)
       if (mergedFirstBlock) {
         systemBlocks[0] = mergedFirstBlock
       } else {
         systemBlocks.unshift(goalBlock)
       }
-      output.system = systemBlocks
+      // OpenCode 1 keeps its own reference to this array and ignores what the
+      // property is reassigned to, so the edit has to happen in place.
+      if (Array.isArray(output.system)) output.system.splice(0, output.system.length, ...systemBlocks)
+      else output.system = systemBlocks
     },
 
     "experimental.session.compacting": async (input, output) => {

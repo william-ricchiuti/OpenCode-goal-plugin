@@ -80,11 +80,13 @@ generated message/session before treating it as plugin-owned. Each retained
 file must yield at least one resolved companion part; a host-reported read error
 pauses the goal without reclassifying the command as human intervention.
 
-OpenCode 1.17.15 and 1.18.10 do not invoke
-`experimental.chat.system.transform`. Control-command correctness therefore
-comes from the rewritten turn's escaped reporting frame, fail-closed tool
-blocking, and parent-correlated lifecycle suppression. The system transform
-remains registered as additional protection for hosts that support it.
+Control-command correctness comes from the rewritten turn's escaped reporting
+frame, fail-closed tool blocking, and parent-correlated lifecycle suppression,
+not from the system prompt. The plugin also adds the goal to the system prompt
+through `experimental.chat.system.transform`. OpenCode 1 passes its own array to
+that hook and ignores a replacement, so releases up to 0.11.4, which replaced
+it, never got the goal into the prompt there. Earlier versions of this page
+wrongly said that OpenCode 1.17.15 and 1.18.10 do not call the hook.
 
 ## OpenCode 2
 
