@@ -242,3 +242,54 @@ for (const [name, release] of Object.entries({
     assert.equal((await host.tool("goal_resume")).error, undefined)
   })
 }
+
+test("an agent cannot hide spending by pausing and resuming the goal", async (t) => {
+  const host = await createStepHost()
+  t.after(() => host.dispose())
+  await host.command("ship it --max-cost 1")
+  const pause = () => host.tool("goal_pause")
+  const resume = () => host.tool("goal_resume")
+
+  // Every step works while the goal looks paused.
+  await host.step({ tool: "goal_pause", during: pause, cost: 0.2 })
+  await host.step({ tool: "bash", cost: 0.2 })
+  await host.step({ tool: "goal_resume", during: resume, cost: 0.2 })
+  await host.step({ tool: "goal_pause", during: async () => { await pause(); await resume(); await pause() }, cost: 0.6 })
+
+  assert.ok(Math.abs(testInternals.currentGoal(host.sessionID).usage.cost - 1.2) < 1e-9)
+  assert.equal((await resume()).error, "limit_reached")
+})
+
+test("the step that a user message interrupts, and the one that resumes, still count", async (t) => {
+  const host = await createStepHost()
+  t.after(() => host.dispose())
+  await host.command("ship it --max-cost 5")
+  await host.step({ tool: "bash", during: () => host.user("hold on, what is this?"), cost: 0.8 })
+  await host.step({ text: "A build script.", cost: 0.3 })
+  await host.step({ tool: "goal_resume", during: () => host.tool("goal_resume"), cost: 0.1 })
+  await host.step({ tool: "bash", cost: 0.4 })
+  assert.ok(Math.abs(testInternals.currentGoal(host.sessionID).usage.cost - 1.3) < 1e-9)
+})
+
+const ESC = { error: { name: "MessageAbortedError", data: { message: "Aborted" } } }
+
+test("Esc holds the goal even when the agent paused it first", async (t) => {
+  const host = await createStepHost()
+  t.after(() => host.dispose())
+  await host.command("ship it")
+  await host.tool("goal_pause")
+  await host.event("session.error", ESC)
+  await host.user("what happened?")
+  assert.equal((await host.tool("goal_resume")).error, "held_by_user")
+})
+
+test("Esc on an answer to the user's own question does not hold a paused goal", async (t) => {
+  const host = await createStepHost()
+  t.after(() => host.dispose())
+  await host.command("ship it")
+  await host.turn({ tool: "edit" }, { text: "Working." })
+  await host.user("explain this file")
+  await host.event("session.error", ESC)
+  await host.user("fine, resume the goal")
+  assert.equal((await host.tool("goal_resume")).error, undefined)
+})

@@ -959,7 +959,7 @@ const mutants = [
   {
     name: "paused chat is not charged to the goal",
     file: "src/goal-plugin.js",
-    from: "if (goal.stopped && !goal.handoffPending && !goal.messageIDs.has(currentMessageID)) {",
+    from: "if (goal.stopped && runtime.unchargedTurns.has(message.parentID)) {",
     to: "if (false) {",
     test: "test/agent-limits.test.js",
   },
@@ -1008,8 +1008,22 @@ const mutants = [
   {
     name: "/goal pause ends the handoff turn",
     file: "src/goal-plugin.js",
-    from: "        goal.heldByUser = true\n        goal.handoffPending = false\n",
-    to: "        goal.heldByUser = true\n",
+    from: "        goal.heldByUser = true\n        goal.handoffPending = false\n        if (alreadyPaused) {",
+    to: "        goal.heldByUser = true\n        if (alreadyPaused) {",
+    test: "test/stopped-goal-reports.test.js",
+  },
+  {
+    name: "an agent cannot hide spending by pausing",
+    file: "src/goal-plugin.js",
+    from: "if (goal.stopped && runtime.unchargedTurns.has(message.parentID)) {",
+    to: "if (goal.stopped) {",
+    test: "test/agent-limits.test.js",
+  },
+  {
+    name: "a command takes over from a waiting idle handler",
+    file: "src/goal-plugin.js",
+    from: "    currentRuntime().continuationControllers.get(sessionID)?.abort()\n    activeContinues.delete(sessionID)\n  }\n",
+    to: "  }\n",
     test: "test/stopped-goal-reports.test.js",
   },
 ]

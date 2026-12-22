@@ -130,6 +130,9 @@ function createRuntimeState() {
     // Who opened each session's current turn: "user", "command" or
     // "continuation". Absent until the host reports a turn.
     turnOpeners: new Map(),
+    // User messages sent while the goal was paused. Their turns are the user's
+    // own business, so what those turns spend is not charged to the goal.
+    unchargedTurns: new Map(),
     commandOutputs: new WeakMap(),
     ownedPluginMessages: new Map(),
     suppressedCommandAssistants: new Map(),
@@ -208,7 +211,7 @@ const SEQUENCE_COMMANDS = ["sequence", "sisyphus"]
 const BARE_COMMANDS = new Set(["status", "history", "list", "resume", ...PAUSE_COMMANDS, ...CLEAR_COMMANDS])
 // Words that can follow a control word without making it an objective, as in
 // "pause now", "resume please" or "status?".
-const COMMAND_FILLER = /^(?:\s+(?:now|please|for|it|this|that|all|everything|my|current|goal|goals|the|work|working|again))*\s*[.!?]*$/i
+const COMMAND_FILLER = /^(?:,?\s+(?:now|for now|please|it|this|that|all|everything|goal|goals|the|current))*\s*[.!?]*$/i
 
 // The control word that `args` stands for, or "" when it is an objective.
 // "stop the memory leak" and "clear the cache" are objectives.
@@ -1195,6 +1198,7 @@ function clearRuntimeState() {
   runtime.turnOpeners.clear()
   runtime.ownedPluginMessages.clear()
   runtime.suppressedCommandAssistants.clear()
+  runtime.unchargedTurns.clear()
   runtime.passiveSessions.clear()
 }
 
@@ -4947,8 +4951,17 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
     }
   }
 
-  // Goals whose final handoff report an idle handler is judging right now.
-  const handoffsUnderReview = new WeakSet()
+  // Goals whose final handoff report an idle handler is judging right now, with
+  // that handler's own record, so that an old handler cannot clear a newer mark.
+  const handoffsUnderReview = new WeakMap()
+
+  // A command that restarts or switches the goal takes over from an idle handler
+  // that is still waiting for a verdict or a delay. Left in place, its guard
+  // would swallow the next idle and the goal would sit there with no driver.
+  const releaseIdleHandler = (sessionID) => {
+    currentRuntime().continuationControllers.get(sessionID)?.abort()
+    activeContinues.delete(sessionID)
+  }
 
   const pauseActiveGoal = async (
     sessionID,
@@ -4958,7 +4971,17 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
     if (!goal) return false
     // Already stopped: keep the recorded reason (blocked, user pause, audit
     // rejection) instead of relabelling it with a later error or abort.
-    if (goal.stopped) return false
+    if (goal.stopped) {
+      // The user stopping the goal's own turn (a final handoff, or one in which
+      // the agent paused first) still has to stick. Stopping an answer to a
+      // question of theirs says nothing about the goal.
+      if (byUser && currentRuntime().turnOpeners.get(sessionID) !== "user" && (!goal.heldByUser || goal.handoffPending)) {
+        goal.heldByUser = true
+        goal.handoffPending = false
+        await persist(sessionID)
+      }
+      return false
+    }
     currentRuntime().continuationControllers.get(sessionID)?.abort()
     // A goal stopping while deferred must release its watched children, or the
     // watch outlives the goal and a later child idle re-drives a dead loop.
@@ -5504,10 +5527,15 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       if (text === commandPrefix || text.startsWith(`${commandPrefix} `)) return
 
       const goal = goalStates.get(sessionID)
-      if (!goal || goal.stopped) return
+      if (!goal) return
+      if (goal.stopped) {
+        if (currentMessageID) setBoundedMessageValue(runtime.unchargedTurns, currentMessageID, true)
+        return
+      }
       // With noInterruptOnUserMessage, a human message steers the running loop
       // instead of pausing the goal for /goal resume.
       if (goal.options.noInterruptOnUserMessage) return
+      if (currentMessageID) setBoundedMessageValue(runtime.unchargedTurns, currentMessageID, true)
       await pauseActiveGoal(sessionID, {
         stopReason: "user intervention",
         status: "Auto-continue paused because a new human message arrived; the latest instruction wins.",
@@ -5696,10 +5724,8 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           replaceCommandOutputText(output, "Goal is already running.")
           return
         }
-        if (judgingHandoff) {
-          currentRuntime().continuationControllers.get(sessionID)?.abort()
-          activeContinues.delete(sessionID)
-        }
+        handoffsUnderReview.delete(goal)
+        releaseIdleHandler(sessionID)
 
         resetGoalBudget(goal)
         // goalId is stable across budget windows; runId is the execution epoch.
@@ -5756,6 +5782,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           return
         }
 
+        releaseIdleHandler(sessionID)
         goal.condition = newObjective
         goal.runId = randomUUID()
         // Editing the objective revises the goal in place: keep the turn,
@@ -5928,6 +5955,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           replaceCommandOutputText(output, `Goal already focused: ${target.condition}`)
           return
         }
+        releaseIdleHandler(sessionID)
         if (current) {
           current.stopped = true
           current.stopReason = "backgrounded"
@@ -6297,11 +6325,15 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         // not re-inflate totalTokens.
         if (seenTokens.has(currentMessageID) && !goal.messageIDs.has(currentMessageID)) return
 
-        // What the user does while the goal is paused is not the goal's spending.
-        // Remember the message so that a late update cannot charge it after a
-        // resume. A step the goal had already started still counts.
-        if (goal.stopped && !goal.handoffPending && !goal.messageIDs.has(currentMessageID)) {
-          setBoundedMessageValue(seenTokens, currentMessageID, totalTokensForMessage(message))
+        // A turn the user opened while the goal was paused is not the goal's
+        // spending. Everything else is, also after a pause in mid-turn: a step
+        // reports its usage only when its tools are done, so the agent could
+        // otherwise hide a step by pausing the goal in it. Once the goal runs
+        // again, the rest of the turn counts too. Remember a finished step, so
+        // that a late repeat of its event is not charged after a resume.
+        if (goal.stopped && runtime.unchargedTurns.has(message.parentID)) {
+          const spent = totalTokensForMessage(message)
+          if (spent > 0) setBoundedMessageValue(seenTokens, currentMessageID, spent)
           return
         }
 
@@ -6468,7 +6500,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         // again on the way out unless they recorded an outcome.
         handoffStop = { stopReason: goal.stopReason, lastStatus: goal.lastStatus }
         goal.stopped = false
-        handoffsUnderReview.add(goal)
+        handoffsUnderReview.set(goal, handoffStop)
         commandMessages = handoffMessages
       }
       const goalID = goal.goalId
@@ -7213,7 +7245,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         // the goal completed) and a new handler has since set a fresh token,
         // we must not clobber the new handler's guard.
         if (activeContinues.get(sessionID) === continueToken) activeContinues.delete(sessionID)
-        handoffsUnderReview.delete(goal)
+        if (handoffsUnderReview.get(goal) === handoffStop) handoffsUnderReview.delete(goal)
         if (handoffStop && currentGoal(sessionID, goalID, runID) === goal && !goal.stopped) {
           Object.assign(goal, handoffStop, { stopped: true })
         }

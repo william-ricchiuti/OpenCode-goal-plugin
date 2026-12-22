@@ -127,3 +127,32 @@ test("/goal resume works while the verifier is still judging a handoff report", 
   await host.turn(...working)
   assert.equal(host.prompts.length, sent + 1)
 })
+
+test("Esc ends the handoff turn", async (t) => {
+  const host = await hostFor(t)
+  await limits["turn limit"](host)
+  await host.event("session.error", { error: { name: "MessageAbortedError", data: { message: "Aborted" } } })
+  assert.equal((await host.tool("goal_complete", { summary: "x" })).ok, false)
+})
+
+for (const [name, args, setup] of [
+  ["edit", "edit ship it with docs", async () => {}],
+  ["focus", "focus 2", async (host) => { await host.command("add another goal"); await host.command("focus 1") }],
+]) {
+  test(`/goal ${name} while a completion is being judged leaves the goal running`, async (t) => {
+    let judge
+    const host = await hostFor(t, { auditor: () => new Promise((resolve) => { judge = resolve }) })
+    await host.command("ship it")
+    await setup(host)
+    await host.step({ text: DONE })
+    const idle = host.idle()
+    while (!judge) await new Promise((resolve) => setTimeout(resolve, 1))
+    await host.command(args)
+    const sent = host.prompts.length
+    await host.turn(...working)
+    assert.equal(host.prompts.length, sent + 1)
+    judge({ approved: true })
+    await idle
+    assert.match(await host.status(), /State: active/)
+  })
+}

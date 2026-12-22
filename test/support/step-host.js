@@ -73,17 +73,24 @@ export async function createStepHost({ options = {}, directory, client: clientOv
     },
     /** An ordinary human message. */
     user: (text) => admit([{ type: "text", text }]),
-    /** Append one model step without ending the turn. */
-    async step({ text, tool, cost = 0, tokens = {} } = {}) {
+    /**
+     * Append one model step without ending the turn. Like OpenCode 1, it reports
+     * the step with no usage first and its usage once the step's tools are done;
+     * `during` runs in between, for goal tools called in that step.
+     */
+    async step({ text, tool, during, cost = 0, tokens = {} } = {}) {
       const parts = []
       if (tool) parts.push({ type: "tool", tool, callID: `call-${counter}`, state: { status: "completed" } })
       if (text !== undefined) parts.push({ type: "text", text })
       const entry = append("assistant", parts, {
         parentID: turnUserID,
-        cost,
-        tokens: { input: 1000, output: 100, reasoning: 0, cache: { read: 0, write: 0 }, ...tokens },
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
       })
-      await event("message.updated", { info: entry.info })
+      await event("message.updated", { info: structuredClone(entry.info) })
+      await during?.()
+      Object.assign(entry.info, { cost, tokens: { ...entry.info.tokens, input: 1000, output: 100, ...tokens } })
+      await event("message.updated", { info: structuredClone(entry.info) })
       return entry
     },
     idle: () => event("session.status", { status: { type: "idle" } }),
