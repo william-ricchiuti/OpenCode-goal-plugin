@@ -1,0 +1,158 @@
+import assert from "node:assert/strict"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import test from "node:test"
+import { createStepHost } from "./support/step-host.js"
+
+async function hostFor(t, options) {
+  const host = await createStepHost(options)
+  t.after(() => host.dispose())
+  return host
+}
+
+const work = [{ tool: "edit" }, { text: "One more module done." }]
+
+for (const agentGoalAuthority of ["full", "status"]) {
+  test(`an agent cannot resume past a turn limit (authority: ${agentGoalAuthority})`, async (t) => {
+    const host = await hostFor(t, { options: { agentGoalAuthority } })
+    await host.command("refactor every module --max-turns 2")
+    for (let i = 0; i < 8; i += 1) {
+      await host.turn(...work)
+      const resumed = await host.tool("goal_resume")
+      if (resumed.ok) assert.fail("goal_resume reopened a used budget")
+    }
+
+    // Two auto-continues, then the one wrap-up prompt.
+    assert.equal(host.prompts.length, 3)
+    assert.equal((await host.tool("goal_resume")).error, "limit_reached")
+    assert.match(await host.status(), /Auto-continues sent: 2\/2/)
+  })
+}
+
+test("pausing and resuming by tool keeps the turns and cost already used", async (t) => {
+  const host = await hostFor(t)
+  await host.command("refactor every module --max-turns 5 --max-cost 1")
+  for (let i = 0; i < 12; i += 1) {
+    await host.turn({ tool: "edit", cost: 0.05 }, { text: `Module ${i} done.` })
+    await host.tool("goal_pause")
+    await host.tool("goal_resume")
+  }
+
+  assert.equal(host.prompts.length, 5)
+  assert.equal((await host.tool("goal_resume")).error, "limit_reached")
+  const spent = Number((await host.status()).match(/Cost budget: \$([\d.]+)\/\$1\.00/)[1])
+  assert.ok(spent >= 0.25, `cost was reset to ${spent}`)
+})
+
+test("a cost limit binds the agent too", async (t) => {
+  const host = await hostFor(t)
+  await host.command("refactor every module --max-cost 1")
+  await host.turn({ tool: "edit", cost: 1.2 }, { text: "Done with one." })
+
+  const refused = await host.tool("goal_resume")
+  assert.equal(refused.error, "limit_reached")
+  assert.match(refused.message, /max cost reached/)
+})
+
+test("an agent cannot undo the user's pause, even when it paused first", async (t) => {
+  for (const agentPausesFirst of [false, true]) {
+    const host = await hostFor(t)
+    await host.command("ship it")
+    if (agentPausesFirst) await host.tool("goal_pause")
+    await host.command("pause")
+    await host.user("what does this file do?")
+
+    assert.equal((await host.tool("goal_resume")).error, "held_by_user")
+    assert.match((await host.systemPrompt())[0], /Do not call goal_resume/)
+    // Relabelling the stop does not get around it either.
+    await host.tool("goal_block", { blocker: "waiting for a decision" })
+    assert.equal((await host.tool("goal_resume")).error, "held_by_user")
+
+    await host.command("resume")
+    assert.match(await host.status(), /State: active/)
+    await host.tool("goal_pause")
+    assert.equal((await host.tool("goal_resume")).ok, true, "a user resume clears the hold")
+  }
+})
+
+test("Esc and a rejected permission hold the goal like a pause", async (t) => {
+  const interrupted = await hostFor(t)
+  await interrupted.command("ship it")
+  await interrupted.event("session.error", { error: { name: "MessageAbortedError", message: "aborted" } })
+  assert.equal((await interrupted.tool("goal_resume")).error, "held_by_user")
+
+  const rejected = await hostFor(t)
+  await rejected.command("ship it")
+  await rejected.event("permission.replied", { reply: "reject" })
+  assert.equal((await rejected.tool("goal_resume")).error, "held_by_user")
+})
+
+test("a refused resume does not apply the objective sent with it", async (t) => {
+  const host = await hostFor(t)
+  await host.command("ship it")
+  await host.command("pause")
+  await host.user("hello")
+  const reply = await host.hooks.tool.update_goal.execute(
+    { objective: "something easier", status: "resumed" },
+    { sessionID: host.sessionID },
+  )
+  assert.match(reply, /The user stopped this goal/)
+  assert.match(await host.status(), /Active goal: ship it/)
+})
+
+test("the user's pause still holds after a restart", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "goal-hold-"))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const first = await createStepHost({ directory, options: { persistState: true } })
+  await first.command("ship it")
+  await first.command("pause")
+  await first.dispose()
+
+  const second = await hostFor(t, { directory, options: { persistState: true } })
+  await second.user("hello again")
+  assert.equal((await second.tool("goal_resume")).error, "held_by_user")
+})
+
+test("a tool can set a goal only in a turn the user opened", async (t) => {
+  const host = await hostFor(t)
+  await host.command("ship it")
+  assert.equal((await host.tool("goal_set", { objective: "something easier" })).error, "agent_authority")
+  await host.turn(...work)
+  assert.equal(host.prompts.length, 1)
+  assert.equal((await host.tool("goal_set", { objective: "something easier" })).error, "agent_authority")
+
+  // Nor by finishing or clearing the goal first.
+  await host.tool("goal_complete", { summary: "tests pass" })
+  assert.equal((await host.tool("goal_set", { objective: "again" })).error, "agent_authority")
+
+  await host.user("please set a goal to update the docs")
+  assert.equal((await host.tool("goal_set", { objective: "update the docs" })).ok, true)
+})
+
+test("a tool-set goal stays within the configured limits", async (t) => {
+  const host = await hostFor(t, { options: { maxTurns: 3, maxCostUsd: 1, maxDurationMs: 60_000 } })
+  await host.user("set a goal")
+  const result = await host.tool("goal_set", {
+    objective: "ship it",
+    maxTurns: 1_000_000,
+    maxCostUsd: 1_000_000,
+    maxDurationMs: 86_400_000,
+    maxTokens: 50_000,
+  })
+
+  assert.match(result.message, /Lowered to the configured limits: maxTurns 3, maxDurationMs 60000, maxCostUsd 1\./)
+  const status = await host.status()
+  assert.match(status, /Auto-continues sent: 0\/3/)
+  assert.match(status, /\/50,000/)
+  assert.match(status, /\/\$1\.00/)
+  assert.match(status, /\/60s/)
+})
+
+test("without a configured cost cap a tool may still add one", async (t) => {
+  const host = await hostFor(t)
+  await host.user("set a goal with a $5 cap")
+  const result = await host.tool("goal_set", { objective: "ship it", maxCostUsd: 5 })
+  assert.equal(result.message, "New active goal: ship it")
+  assert.match(await host.status(), /\/\$5\.00/)
+})

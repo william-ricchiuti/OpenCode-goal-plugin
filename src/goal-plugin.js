@@ -127,6 +127,9 @@ function createRuntimeState() {
     appliedTitles: new Map(),
     pendingCommandTurns: new Map(),
     activeCommandTurns: new Map(),
+    // Who opened each session's current turn: "user", "command" or
+    // "continuation". Absent until the host reports a turn.
+    turnOpeners: new Map(),
     commandOutputs: new WeakMap(),
     ownedPluginMessages: new Map(),
     suppressedCommandAssistants: new Map(),
@@ -1149,6 +1152,7 @@ function clearRuntimeState() {
   runtime.appliedTitles.clear()
   runtime.pendingCommandTurns.clear()
   runtime.activeCommandTurns.clear()
+  runtime.turnOpeners.clear()
   runtime.ownedPluginMessages.clear()
   runtime.suppressedCommandAssistants.clear()
   runtime.passiveSessions.clear()
@@ -1182,6 +1186,7 @@ function clearSessionRuntimeState(
   if (!preserveCommandSecurity) {
     runtime.pendingCommandTurns.delete(sessionID)
     runtime.activeCommandTurns.delete(sessionID)
+    runtime.turnOpeners.delete(sessionID)
     for (const [messageID, owner] of runtime.ownedPluginMessages) {
       if (owner?.sessionID === sessionID) runtime.ownedPluginMessages.delete(messageID)
     }
@@ -1309,6 +1314,28 @@ function restoreAfterTerminalPersistenceFailure(
   return true
 }
 
+// Why this goal's current budget window is used up, or "" while some is left.
+function exhaustedBudget(goal) {
+  const reached = stopReason(goal)
+  if (reached) return reached
+  const wrapupAt = Math.floor(goal.options.maxTokens * goal.options.budgetWrapupRatio)
+  return goal.totalTokens >= wrapupAt ? `context budget used (${wrapupAt.toLocaleString()} tokens)` : ""
+}
+
+// Restart a stopped goal inside the budget window it already has. This is all an
+// agent tool may do; opening a new window is the user's call (resetGoalBudget).
+function continueGoalWithinBudget(goal) {
+  goal.runId = randomUUID()
+  resumeGoalClock(goal)
+  goal.noProgressTurns = 0
+  goal.noToolCallTurns = 0
+  goal.promptFailures = 0
+  goal.formatFailures = 0
+  goal.stalledCompactions = 0
+  goal.continuationClaim = null
+  goal.skipNextTerminalCheck = false
+}
+
 function resetGoalBudget(goal) {
   // Do NOT delete old message IDs from seenTokens here. The message.updated
   // handler guards against stale re-deliveries by checking whether the message ID
@@ -1318,6 +1345,7 @@ function resetGoalBudget(goal) {
   // Keep the registry identity stable. runId is the execution epoch used to
   // reject stale handlers from the previous budget window.
   goal.runId = randomUUID()
+  goal.heldByUser = false
   goal.startedAt = Date.now()
   goal.pausedAt = 0
   goal.turnCount = 0
@@ -1670,6 +1698,11 @@ function normalizePersistedGoal(rawGoal) {
     budgetWrapupSent: rawGoal.budgetWrapupSent === true,
     stopped: rawGoal.stopped === true,
     stopReason: typeof rawGoal.stopReason === "string" ? rawGoal.stopReason : "",
+    // State written before 0.11.5 does not say who paused; assume the user did.
+    heldByUser:
+      typeof rawGoal.heldByUser === "boolean"
+        ? rawGoal.heldByUser
+        : rawGoal.stopped === true && (rawGoal.stopReason === "paused" || USER_STOP_REASONS.has(rawGoal.stopReason)),
     promptFailures: toNonNegativeInteger(rawGoal.promptFailures),
     formatFailures: toNonNegativeInteger(rawGoal.formatFailures),
     compactionEpoch: toNonNegativeInteger(rawGoal.compactionEpoch),
@@ -3279,6 +3312,9 @@ function buildGoalState(sessionID, condition, options, meta = {}, lastStatus = "
     budgetWrapupSent: false,
     stopped: false,
     stopReason: "",
+    // Set when the user stopped this goal (`/goal pause`, Esc, a rejected
+    // permission). Agent tools may not undo that.
+    heldByUser: false,
     promptFailures: 0,
     formatFailures: 0,
     compactionEpoch: 0,
@@ -3297,6 +3333,9 @@ function buildGoalState(sessionID, condition, options, meta = {}, lastStatus = "
     skipNextTerminalCheck: false,
   }
 }
+
+// Host events that mean the user stopped the turn (see terminalEvent).
+const USER_STOP_REASONS = new Set(["user interrupted", "permission rejected"])
 
 const AGENT_UPDATE_STATUSES = new Set(["complete", "blocked", "paused", "resumed"])
 const AGENT_COMPLETE_SUCCESS = "Goal marked complete and archived."
@@ -3346,6 +3385,40 @@ function buildAgentToolHandlers({
     return `Agents cannot ${verb} in this session (agentGoalAuthority: "status"). Ask the user to run ${hint}.`
   }
 
+  // Limits and user stops bind the agent. Only the user can lift either, so an
+  // agent resume keeps the budget already spent and never undoes a user's stop.
+  // Returns the refusal, or null when the agent may resume.
+  function agentResumeRefusal(goal) {
+    if (goal.heldByUser) {
+      return goalToolFailure(
+        "held_by_user",
+        `The user stopped this goal, so agent tools cannot resume it. Ask the user to run /${commandName} resume.`,
+      )
+    }
+    const exhausted = exhaustedBudget(goal)
+    if (exhausted) {
+      return goalToolFailure(
+        "limit_reached",
+        `This goal has used its budget: ${exhausted}. Agent tools cannot open a new one. Ask the user to run /${commandName} resume.`,
+      )
+    }
+    return null
+  }
+
+  // A tool-set goal may be tighter than the configured limits, never looser.
+  // `maxCostUsd: 0` means "no cap", so it is not a ceiling and not a request.
+  function limitsForAgentGoal(args) {
+    const limits = {}
+    const lowered = []
+    for (const field of ["maxTurns", "maxTokens", "maxDurationMs", "maxCostUsd"]) {
+      if (!Number.isFinite(args[field])) continue
+      const ceiling = defaultGoalOptions[field] || Infinity
+      limits[field] = Math.min(args[field], ceiling)
+      if (limits[field] !== args[field]) lowered.push(`${field} ${ceiling}`)
+    }
+    return { limits, lowered }
+  }
+
   // Use persistTerminalState (which logs on failure) for terminal operations when
   // available; fall back to plain persist for callers that don't wire it up (e.g.
   // tests using buildAgentToolHandlers directly).
@@ -3387,6 +3460,15 @@ function buildAgentToolHandlers({
     if (!objective) return goalToolFailure("invalid_objective", "No objective provided. Pass a non-empty `objective`.")
     const replaceLock = agentLockMessage(sessionID, "replace")
     if (replaceLock) return goalToolFailure("agent_authority", replaceLock)
+    // A new goal is a new budget, so it takes a user's message to start one. In a
+    // turn the plugin opened, nobody asked for it.
+    const opener = currentRuntime().turnOpeners.get(sessionID)
+    if (opener === "command" || opener === "continuation") {
+      return goalToolFailure(
+        "agent_authority",
+        `A goal can only be set by a tool in a turn that the user's own message started. Ask the user to run /${commandName} <objective>.`,
+      )
+    }
     if (objective.length > MAX_GOAL_OBJECTIVE_LENGTH)
       return goalToolFailure("invalid_objective", `Invalid objective: must be ${MAX_GOAL_OBJECTIVE_LENGTH} characters or fewer.`)
     for (const [field, value] of [["successCriteria", args.successCriteria], ["constraints", args.constraints]]) {
@@ -3405,13 +3487,8 @@ function buildAgentToolHandlers({
       return goalToolFailure("invalid_budget", `Invalid maxCostUsd: ${args.maxCostUsd} — must be a positive number of US dollars.`)
     if (args.mode !== undefined && !GOAL_MODES.has(String(args.mode).toLowerCase()))
       return goalToolFailure("invalid_mode", `Invalid mode: ${args.mode} (expected ${[...GOAL_MODES].join(" or ")}).`)
-    const options = normalizeOptions({
-      ...defaultGoalOptions,
-      ...(Number.isFinite(args.maxTurns) ? { maxTurns: args.maxTurns } : {}),
-      ...(Number.isFinite(args.maxTokens) ? { maxTokens: args.maxTokens } : {}),
-      ...(Number.isFinite(args.maxDurationMs) ? { maxDurationMs: args.maxDurationMs } : {}),
-      ...(Number.isFinite(args.maxCostUsd) ? { maxCostUsd: args.maxCostUsd } : {}),
-    })
+    const { limits, lowered } = limitsForAgentGoal(args)
+    const options = normalizeOptions({ ...defaultGoalOptions, ...limits })
     const meta = {
       successCriteria: typeof args.successCriteria === "string" ? args.successCriteria : "",
       constraints: typeof args.constraints === "string" ? args.constraints : "",
@@ -3445,7 +3522,10 @@ function buildAgentToolHandlers({
     // that build XML (buildGoalBlock, buildContinueMessage) can apply escaping
     // themselves. Escaping here prevents XML metacharacters in user-supplied
     // objectives from breaking tool-result boundaries in XML-serialized formats.
-    return goalToolSuccess(`New ${heldLabel ? "held" : "active"} goal: ${escapeGoalText(goal.condition)}`)
+    const loweredNote = lowered.length
+      ? `\nLowered to the configured limits: ${lowered.join(", ")}. The user can set higher ones with /${commandName} <objective> --max-turns, --max-minutes, --max-tokens or --max-cost.`
+      : ""
+    return goalToolSuccess(`New ${heldLabel ? "held" : "active"} goal: ${escapeGoalText(goal.condition)}${loweredNote}`)
   }
 
   async function setGoal(sessionID, args = {}) {
@@ -3473,6 +3553,11 @@ function buildAgentToolHandlers({
         "Use two separate calls: first update the objective (which revises the goal), " +
         "then mark it complete after completing the revised work."
       )
+    }
+
+    if (goal.stopped && String(args.status ?? "").trim().toLowerCase() === "resumed") {
+      const refusal = agentResumeRefusal(goal)
+      if (refusal) return refusal.message
     }
 
     const messages = []
@@ -3735,20 +3820,20 @@ function buildAgentToolHandlers({
         }
       } else if (status === "resumed") {
         if (!goal.stopped)
-          return "Goal is already running. Pause or stop it first if you want to reset the budget window."
-        resetGoalBudget(goal)
+          return "Goal is already running."
+        continueGoalWithinBudget(goal)
         // goalId is stable across budget windows; runId is the execution epoch.
         // Keeping the existing registry entry also preserves multi-goal order.
         focusGoal(sessionID, goal)
         goal.stopped = false
         goal.stopReason = ""
         goal.blockedReason = ""
-        goal.lastStatus = "Goal resumed with a fresh local budget."
+        goal.lastStatus = "Goal resumed within its remaining budget."
         const heldLabel = await holdRestrictedActivation(sessionID, goal)
-        pushHistory(goal, "resumed", "Resumed via agent tool with a fresh local budget window.")
-        messages.push(heldLabel ? `Goal held while ${heldLabel} is active; switch to an executing agent before resuming.` : "Goal resumed with fresh limits.")
+        pushHistory(goal, "resumed", "Resumed via agent tool within the remaining budget.")
+        messages.push(heldLabel ? `Goal held while ${heldLabel} is active; switch to an executing agent before resuming.` : "Goal resumed within its remaining budget.")
         lifecycleNotice = {
-          text: heldLabel ? `Goal held while ${heldLabel} is active.` : "Goal resumed with fresh limits.",
+          text: heldLabel ? `Goal held while ${heldLabel} is active.` : "Goal resumed within its remaining budget.",
           transition: "resumed",
           expectedState: heldLabel ? "paused" : "active",
         }
@@ -3807,7 +3892,7 @@ function buildAgentToolHandlers({
       : "Goal cleared."
   }
 
-  return { getGoal, getGoalHistory, setGoal, setGoalResult, updateGoal, clearGoal, agentLockMessage }
+  return { getGoal, getGoalHistory, setGoal, setGoalResult, updateGoal, clearGoal, agentLockMessage, agentResumeRefusal }
 }
 
 function agentToolSessionID(ctx) {
@@ -3941,6 +4026,10 @@ function buildAgentTools(
       if (args.status === "resumed" && !before.stopped) {
         return goalToolFailure("already_running", "Goal is already running.")
       }
+      if (args.status === "resumed") {
+        const refusal = handlers.agentResumeRefusal?.(before)
+        if (refusal) return refusal
+      }
       const message = await handlers.updateGoal(sessionID, args)
       if (args.status === "complete") {
         if (
@@ -3989,7 +4078,8 @@ function buildAgentTools(
       execute: canonicalRun("pause", (sessionID) => canonicalHandlers.update(sessionID, { status: "paused" })),
     }),
     goal_resume: toolHelper({
-      description: "Resume a stopped goal with a fresh local budget window.",
+      description:
+        "Resume a stopped goal within its remaining budget. Refused once a limit is reached or when the user stopped the goal; only the user can then resume it.",
       args: {},
       execute: canonicalRun("resume", (sessionID) => canonicalHandlers.update(sessionID, { status: "resumed" })),
     }),
@@ -4760,6 +4850,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
     goal.stopped = true
     pauseGoalClock(goal)
     goal.stopReason = reason
+    if (USER_STOP_REASONS.has(reason)) goal.heldByUser = true
     goal.lastStatus = `${status} Run /${commandName} resume to continue.`
     goal.continuationClaim = null
     pushHistory(goal, "paused", history)
@@ -5233,6 +5324,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
             commandTurn.textDigest = createHash("sha256").update(routedText).digest("hex")
           }
         }
+        runtime.turnOpeners.set(sessionID, "command")
         runtime.activeCommandTurns.set(sessionID, {
           ...commandTurn,
           messageID: currentMessageID,
@@ -5253,12 +5345,14 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       // in flight; public synthetic/metadata fields alone are never trusted.
       runtime.pendingCommandTurns.delete(sessionID)
       runtime.activeCommandTurns.delete(sessionID)
+      runtime.turnOpeners.set(sessionID, "user")
       if (loadResult.kind !== "active") return
       const continuationID = activeContinues.get(sessionID)
       if (
         currentMessageID &&
         pluginMessageMatches(message, "continuation", continuationID)
       ) {
+        runtime.turnOpeners.set(sessionID, "continuation")
         rememberOwnedPluginMessage(message, sessionID, "continuation", continuationID)
         return
       }
@@ -5415,7 +5509,12 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           replaceCommandOutputText(output, `No active goal. Set one with \`/${commandName} <condition>\`.`)
           return
         }
-        if (goal.stopped && goal.stopReason === "paused") {
+        const alreadyPaused = goal.stopped && goal.stopReason === "paused"
+        const newlyHeld = !goal.heldByUser
+        goal.heldByUser = true
+        if (alreadyPaused) {
+          // The agent may have paused it first; the user's pause still has to stick.
+          if (newlyHeld) await persist(sessionID)
           replaceCommandOutputText(output, "Goal is already paused.")
           return
         }
@@ -5504,6 +5603,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         // revised goal can continue. A goal that hit a hard limit will re-pause
         // on the next idle (use /goal resume for a fresh budget window).
         resumeGoalClock(goal)
+        goal.heldByUser = false
         goal.stopped = false
         goal.stopReason = ""
         goal.blockedReason = ""
@@ -5665,6 +5765,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           pauseGoalClock(current)
           pushHistory(current, "backgrounded", "Backgrounded when focus switched to another goal.")
         }
+        target.heldByUser = false
         target.stopped = false
         target.stopReason = ""
         target.blockedReason = ""
@@ -6963,7 +7064,9 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
             "<goal_state>paused</goal_state>",
             "A goal exists for this session, but it is paused. Do not continue or modify work toward it, and do not call completion or blocker tools, unless the current user message explicitly asks to resume it.",
             "For status or history requests, only report the goal state; do not change files or goal state.",
-            `To continue, the user can run /${commandName} resume or explicitly ask you to call goal_resume before doing any goal work.`,
+            goal.heldByUser || exhaustedBudget(goal)
+              ? `Only the user can continue it, by running /${commandName} resume. Do not call goal_resume.`
+              : `To continue, the user can run /${commandName} resume or explicitly ask you to call goal_resume before doing any goal work.`,
             "</opencode_goal_plugin>",
           ].join("\n")
         : [

@@ -335,6 +335,8 @@ export interface GoalPluginOptions {
    * and create one when none is live, but only the user, through the slash
    * command, can replace, edit, or clear a goal. Refusals are returned as tool
    * results (an `agent_authority` failure envelope for `goal_set`).
+   * In both modes agent tools cannot reset limits, resume a goal the user
+   * stopped, or set limits looser than the configured ones.
    * @default "full"
    */
   agentGoalAuthority?: "full" | "status"
