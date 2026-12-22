@@ -137,6 +137,7 @@ test("Esc ends the handoff turn", async (t) => {
 
 for (const [name, args, setup] of [
   ["edit", "edit ship it with docs", async () => {}],
+  ["add", "add write the docs", async () => {}],
   ["focus", "focus 2", async (host) => { await host.command("add another goal"); await host.command("focus 1") }],
 ]) {
   test(`/goal ${name} while a completion is being judged leaves the goal running`, async (t) => {
@@ -156,3 +157,40 @@ for (const [name, args, setup] of [
     assert.match(await host.status(), /State: active/)
   })
 }
+
+test("a verdict from before a goal went to the background no longer counts", async (t) => {
+  let judge
+  const host = await hostFor(t, { auditor: () => new Promise((resolve) => { judge = resolve }) })
+  await host.command("ship it")
+  await host.command("add another goal")
+  await host.command("focus 1")
+  await host.step({ text: DONE })
+  const idle = host.idle()
+  while (!judge) await new Promise((resolve) => setTimeout(resolve, 1))
+  await host.command("focus 2")
+  await host.command("focus 1")
+  judge({ approved: true })
+  await idle
+  assert.doesNotMatch(await host.status(), /State: achieved/)
+})
+
+test("/goal edit while a continuation is being sent does not pause the goal", async (t) => {
+  const host = await createStepHost({
+    client: {
+      promptAsync: async (input) => {
+        const parts = input.body?.parts || input.parts
+        const output = { parts: [] }
+        await host.hooks["command.execute.before"]({ command: "goal", sessionID: host.sessionID, arguments: "edit ship it with docs" }, output)
+        await host.hooks["chat.message"](
+          { sessionID: host.sessionID, messageID: "continuation-1", agent: "build" },
+          { message: { id: "continuation-1", role: "user", sessionID: host.sessionID }, parts },
+        )
+        return {}
+      },
+    },
+  })
+  t.after(() => host.dispose())
+  await host.command("ship it")
+  await host.turn(...working)
+  assert.match(await host.status(), /State: active/)
+})

@@ -260,6 +260,33 @@ test("an agent cannot hide spending by pausing and resuming the goal", async (t)
   assert.equal((await resume()).error, "limit_reached")
 })
 
+test("an agent cannot hide spending in a turn the user opened during a pause", async (t) => {
+  const host = await createStepHost()
+  t.after(() => host.dispose())
+  await host.command("ship it --max-cost 1")
+  await host.tool("goal_pause")
+  await host.user("go on with the goal")
+  const during = async () => { await host.tool("goal_resume"); await host.tool("goal_pause") }
+  for (let i = 0; i < 4; i += 1) await host.step({ tool: "bash", during, cost: 0.5 })
+  assert.ok(testInternals.currentGoal(host.sessionID).usage.cost >= 1.5)
+  assert.equal((await host.tool("goal_resume")).error, "limit_reached")
+})
+
+test("a paused chat stays uncharged through a compaction and a status report", async (t) => {
+  const host = await createStepHost()
+  t.after(() => host.dispose())
+  await host.command("ship it --max-cost 1")
+  await host.user("wait, explain this file first")
+  // OpenCode 1 adds its own user messages here without calling chat.message.
+  await host.event("message.updated", { info: { id: "host-made", role: "user", sessionID: host.sessionID } })
+  await host.event("message.updated", {
+    info: { id: "after-compaction", role: "assistant", sessionID: host.sessionID, parentID: "host-made", cost: 0.9, tokens: { input: 10, output: 5 } },
+  })
+  await host.command("status")
+  await host.turn({ text: "The goal is paused.", cost: 0.4 })
+  assert.equal(testInternals.currentGoal(host.sessionID).usage.cost, 0)
+})
+
 test("the step that a user message interrupts, and the one that resumes, still count", async (t) => {
   const host = await createStepHost()
   t.after(() => host.dispose())
@@ -281,6 +308,21 @@ test("Esc holds the goal even when the agent paused it first", async (t) => {
   await host.event("session.error", ESC)
   await host.user("what happened?")
   assert.equal((await host.tool("goal_resume")).error, "held_by_user")
+})
+
+test("Esc on a status report, or the plugin's own abort, does not hold the goal", async (t) => {
+  const host = await createStepHost()
+  t.after(() => host.dispose())
+  await host.command("ship it")
+  await host.tool("goal_pause")
+  await host.command("status")
+  await host.event("session.error", ESC)
+  assert.equal(testInternals.currentGoal(host.sessionID).heldByUser, false)
+
+  await host.command("resume")
+  Object.assign(testInternals.currentGoal(host.sessionID), { stopped: true, stopReason: "stalled compaction" })
+  await host.event("session.error", ESC)
+  assert.equal(testInternals.currentGoal(host.sessionID).heldByUser, false)
 })
 
 test("Esc on an answer to the user's own question does not hold a paused goal", async (t) => {

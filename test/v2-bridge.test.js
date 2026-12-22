@@ -1025,3 +1025,13 @@ test("event subscription drives the V1 event hook and survives handler errors", 
   // auto-continue driver), and foreign-location events never arrive.
   assert.deepEqual(seen, ["session.status", "session.idle"])
 })
+
+test("a V2 step keeps the prompt it started under as its parent", () => {
+  const host = createHostState()
+  const at = (type, data = {}) =>
+    toV1Event({ id: type, type, data: { sessionID: "s1", assistantMessageID: "as-1", ...data } }, host)
+  host.lastPromptMessageIDs.set("s1", "continuation")
+  at("session.step.started", { agent: "build" })
+  host.lastPromptMessageIDs.set("s1", "human")
+  assert.equal(at("session.step.ended", { tokens: { output: 9 } }).properties.info.parentID, "continuation")
+})

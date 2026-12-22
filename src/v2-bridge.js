@@ -231,6 +231,7 @@ export function createHostState() {
     statuses: new Map(),
     children: new Map(),
     assistantAgents: new Map(),
+    assistantParents: new Map(),
     lastPromptMessageIDs: new Map(),
     onCommandRegistryChanged: null,
     disposed: false,
@@ -386,6 +387,13 @@ export function toV1Event(event, host = createHostState()) {
     }
 
     case "session.step.started": {
+      if (data.assistantMessageID && sessionID) {
+        // A message the user sends while the step runs must not become its parent.
+        host.assistantParents.set(data.assistantMessageID, host.lastPromptMessageIDs.get(sessionID) || "")
+        if (host.assistantParents.size > 512) {
+          host.assistantParents.delete(host.assistantParents.keys().next().value)
+        }
+      }
       if (data.assistantMessageID && typeof data.agent === "string") {
         host.assistantAgents.set(data.assistantMessageID, data.agent)
         if (host.assistantAgents.size > 512) {
@@ -401,6 +409,8 @@ export function toV1Event(event, host = createHostState()) {
       if (!messageID || !sessionID) return null
       const agent = host.assistantAgents.get(messageID) || ""
       host.assistantAgents.delete(messageID)
+      const parentID = host.assistantParents.get(messageID) ?? host.lastPromptMessageIDs.get(sessionID)
+      host.assistantParents.delete(messageID)
       // Title and compaction model runs are host bookkeeping, not goal work:
       // charging them to the goal budget (or pausing on their failure) would
       // corrupt the run the same way V1's own filters did.
@@ -409,7 +419,7 @@ export function toV1Event(event, host = createHostState()) {
         id: messageID,
         sessionID,
         role: "assistant",
-        parentID: host.lastPromptMessageIDs.get(sessionID) || "",
+        parentID: parentID || "",
         ...(agent ? { agent } : {}),
         ...(isPlainObject(data.tokens) ? { tokens: data.tokens } : {}),
         ...(typeof data.cost === "number" ? { cost: data.cost } : {}),
