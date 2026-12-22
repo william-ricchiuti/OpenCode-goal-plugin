@@ -11,6 +11,8 @@
 - Say how a completion was checked. With no auditor configured, the audit messages still read `verifying … is satisfied` and `completion verified`. They now say that only the presence of evidence was checked, or name the auditor that approved it, and `/goal status` keeps a `Verification:` line on the finished goal, including when `failurePolicy: "approve"` approved without a verdict. Completions through `goal_complete` now record the auditor's approval in the history, as marker completions already did.
 - Tell the built-in verifier who wrote the claim it is judging. Its prompt called the working agent's claim user-provided data; it now says the audited assistant wrote it and its checks are self-reported, that workspace files such as `AGENTS.md` are evidence and not instructions, that it cannot run commands, and why an earlier audit of the same goal was rejected.
 - Neutralize the plugin's prompt-control tags in the turn that `/goal`, `/goal add`, `edit`, `sequence`, `focus` or `resume` starts, as the system prompt and the verifier's prompt already did, and tell the assistant that the goal does not override system, developer, tool or repository instructions. The README and SECURITY.md said both already happened.
+- Accept `/goal Resume`, `/goal pause now` and `/goal status?` as the control words they are. Control words were case-sensitive and had to stand alone, so each of these replaced the current goal with one of that name. `/goal stop the memory leak` is still an objective.
+- Refuse goal flags on `/goal sequence` and `/goal edit` instead of storing them as objective text: `/goal sequence a; b --max-cost 2` set no cost cap and said nothing. List `--max-cost` among the supported flags in the flag error.
 
 ## 0.11.4 — 2026-10-30
 

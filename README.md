@@ -186,6 +186,8 @@ Clear all live goals in the current session and discard their saved status:
 
 `/goal stop`, `/goal off`, `/goal reset`, `/goal none`, and `/goal cancel` are aliases for `/goal clear`.
 
+Control words work in any case and with a filler word after them, so `/goal Resume` and `/goal pause now` do what they say. Anything longer is an objective: `/goal stop the memory leak` sets a goal.
+
 ### Session forks and child sessions
 
 Goals are scoped to the session where they were created. A child session or a
@@ -218,7 +220,7 @@ A session can hold more than one goal. `/goal <condition>` replaces the focused 
 /goal sequence build the parser; write the tests; ship the release
 ```
 
-The first goal is focused and the rest are queued. `/goal list` marks the session as ordered. Auto-promotion stops when the sequence is exhausted; `/goal clear` ends the sequence.
+A sequence does not take flags such as `--max-cost`; each goal in it uses the configured limits. The first goal is focused and the rest are queued. `/goal list` marks the session as ordered. Auto-promotion stops when the sequence is exhausted; `/goal clear` ends the sequence.
 
 ## Examples
 

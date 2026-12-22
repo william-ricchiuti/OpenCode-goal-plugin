@@ -205,6 +205,17 @@ const PAUSE_COMMANDS = new Set(["pause"])
 // `sequence` is canonical. The former public spelling remains accepted at
 // the parser boundary so existing scripts do not break.
 const SEQUENCE_COMMANDS = ["sequence", "sisyphus"]
+const BARE_COMMANDS = new Set(["status", "history", "list", "resume", ...PAUSE_COMMANDS, ...CLEAR_COMMANDS])
+// Words that can follow a control word without making it an objective, as in
+// "pause now", "resume please" or "status?".
+const COMMAND_FILLER = /^(?:\s+(?:now|please|it|this|that|all|everything|goal|goals|the))*\s*[.!?]*$/i
+
+// The control word that `args` stands for, or "" when it is an objective.
+// "stop the memory leak" and "clear the cache" are objectives.
+function bareCommandFor(args) {
+  const word = args.match(/^[a-z]+/i)?.[0].toLowerCase() || ""
+  return BARE_COMMANDS.has(word) && COMMAND_FILLER.test(args.slice(word.length)) ? word : ""
+}
 const GOAL_FLAG_SPECS = {
   "--max-turns": {
     optionKey: "maxTurns",
@@ -252,6 +263,13 @@ const GOAL_FLAG_SPECS = {
     parse: (value, options) =>
       toPositiveInteger(value, options.noToolCallTurnsBeforePause),
   },
+}
+
+// Goal flags in text that is stored as it is, outside quotes and code fences.
+function goalFlagsIn(text) {
+  const unquoted = String(text).replace(/```[\s\S]*?```|"[^"]*"/g, " ")
+  const flags = unquoted.match(/(?<=^|\s)--[a-z-]+(?==|\s|$)/gi) || []
+  return [...new Set(flags)].filter((flag) => Object.hasOwn(GOAL_FLAG_SPECS, flag.toLowerCase()))
 }
 
 // OpenCode message parts are a discriminated union tagged by `type`. A tool
@@ -2829,7 +2847,7 @@ function formatArgumentErrors(errors) {
     "Goal flags could not be parsed.",
     ...errors.map((error) => `- ${error}`),
     "",
-    "Supported flags: --max-turns, --max-minutes, --max-duration-ms, --max-tokens, --budget, --cooldown-ms, --no-progress-threshold, --no-progress-turns, --no-tool-turns, --success, --constraints, --mode.",
+    "Supported flags: --max-turns, --max-minutes, --max-duration-ms, --max-tokens, --budget, --max-cost, --cooldown-ms, --no-progress-threshold, --no-progress-turns, --no-tool-turns, --success, --constraints, --mode.",
     "You can pass them as `--flag value` or `--flag=value`. Quote multi-word values, e.g. --success \"tests pass and docs updated\".",
   ].join("\n")
 }
@@ -5504,9 +5522,10 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         return
       }
       const args = input.arguments.trim()
+      const bareCommand = bareCommandFor(args)
       pruneGoalResults(defaultGoalOptions)
 
-      if (!args || args === "status") {
+      if (!args || bareCommand === "status") {
         const goal = goalStates.get(sessionID)
         const lastResult = lastGoalResults.get(sessionID)
         replaceCommandOutputText(
@@ -5520,7 +5539,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         return
       }
 
-      if (args === "history") {
+      if (bareCommand === "history") {
         const goal = goalStates.get(sessionID)
         const lastResult = lastGoalResults.get(sessionID)
         replaceCommandOutputText(
@@ -5546,7 +5565,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         return
       }
 
-      if (CLEAR_COMMANDS.has(args)) {
+      if (CLEAR_COMMANDS.has(bareCommand)) {
         // Record the clear in the ledger before cleanupGoal removes the goal
         // object, so reconstructFromLedger can identify cleared goals and skip
         // them rather than reconstructing them after a missing state file.
@@ -5587,7 +5606,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         return
       }
 
-      if (PAUSE_COMMANDS.has(args)) {
+      if (PAUSE_COMMANDS.has(bareCommand)) {
         const goal = goalStates.get(sessionID)
         if (!goal) {
           replaceCommandOutputText(output, `No active goal. Set one with \`/${commandName} <condition>\`.`)
@@ -5623,7 +5642,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         return
       }
 
-      if (args === "resume") {
+      if (bareCommand === "resume") {
         const goal = goalStates.get(sessionID)
         if (!goal) {
           replaceCommandOutputText(output, `No active goal. Set one with \`/${commandName} <condition>\`.`)
@@ -5655,7 +5674,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         return
       }
 
-      if (args === "edit" || args.toLowerCase().startsWith("edit ")) {
+      if (args.toLowerCase() === "edit" || args.toLowerCase().startsWith("edit ")) {
         const goal = goalStates.get(sessionID)
         if (!goal) {
           replaceCommandOutputText(
@@ -5664,11 +5683,20 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           )
           return
         }
-        const newObjective = stripWrappingQuotes(args.slice("edit".length).trim())
+        const editText = args.slice("edit".length).trim()
+        const newObjective = stripWrappingQuotes(editText)
         if (!newObjective) {
           replaceCommandOutputText(
             output,
             `No new objective provided. Use \`/${commandName} edit <new objective>\`.`,
+          )
+          return
+        }
+        const editFlags = goalFlagsIn(editText)
+        if (editFlags.length) {
+          replaceCommandOutputText(
+            output,
+            `\`/${commandName} edit\` changes only the objective, so ${editFlags.join(", ")} would have no effect. The goal was not changed. Put the text in double quotes if the objective is about that flag.`,
           )
           return
         }
@@ -5717,7 +5745,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         return
       }
 
-      if (args === "list") {
+      if (bareCommand === "list") {
         replaceCommandOutputText(output, formatGoalList(sessionID, commandName))
         return
       }
@@ -5727,6 +5755,14 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       )
       if (sequenceCommand) {
         const rest = args.slice(sequenceCommand.length).trim()
+        const sequenceFlags = goalFlagsIn(rest)
+        if (sequenceFlags.length) {
+          replaceCommandOutputText(
+            output,
+            `\`/${commandName} sequence\` does not take flags, so ${sequenceFlags.join(", ")} would have no effect. No goal was set. Every goal in a sequence uses the configured limits. Put the text in double quotes if an objective is about that flag.`,
+          )
+          return
+        }
         const objectives = rest
           .split(/\n|;/)
           .map((part) => stripWrappingQuotes(part.trim()))
@@ -5807,7 +5843,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         return
       }
 
-      if (args === "focus" || args.toLowerCase().startsWith("focus ")) {
+      if (args.toLowerCase() === "focus" || args.toLowerCase().startsWith("focus ")) {
         const ref = args.slice("focus".length).trim()
         const goals = listSessionGoals(sessionID)
         if (!goals.length) {
@@ -5880,7 +5916,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         return
       }
 
-      const isAdd = args === "add" || args.toLowerCase().startsWith("add ")
+      const isAdd = args.toLowerCase() === "add" || args.toLowerCase().startsWith("add ")
       const createArgs = isAdd ? args.slice("add".length).trim() : args
 
       const parsed = parseGoalArguments(createArgs, defaultGoalOptions)
