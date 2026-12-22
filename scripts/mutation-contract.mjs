@@ -8,6 +8,9 @@ import { fileURLToPath } from "node:url"
 const repository = fileURLToPath(new URL("..", import.meta.url))
 const root = await mkdtemp(join(tmpdir(), "opencode-goal-plugin-mutations-"))
 
+// A mutant that makes the suite hang is caught too, but must not hang the gate.
+const MUTANT_TIMEOUT_MS = 120_000
+
 function matchCheckoutNewlines(value, source) {
   const newline = source.includes("\r\n") ? "\r\n" : "\n"
   return value.replace(/\r?\n/g, newline)
@@ -141,15 +144,8 @@ const mutants = [
   {
     name: "lease capability failures keep ordinary host hooks usable",
     file: "src/goal-plugin.js",
-    from: "if (!isPersistenceLeaseContendedError(error) && !isPersistenceLeaseUnavailableError(error)) throw error",
-    to: "if (!isPersistenceLeaseContendedError(error)) throw error",
-    test: "test/host-lifecycle.test.js",
-  },
-  {
-    name: "migration lease capability failures also stay passive",
-    file: "src/goal-plugin.js",
-    from: "if (isPersistenceLeaseUnavailableError(error)) return enterPassiveSession(sessionID, error)",
-    to: "if (false) return enterPassiveSession(sessionID, error)",
+    from: "      return enterPassiveSession(sessionID, error)\n    })",
+    to: "      if (isPersistenceLeaseUnavailableError(error)) throw error\n      return enterPassiveSession(sessionID, error)\n    })",
     test: "test/host-lifecycle.test.js",
   },
   {
@@ -312,8 +308,8 @@ const mutants = [
   {
     name: "control command results carry direct reporting instructions",
     file: "src/goal-plugin.js",
-    from: "const routedText = startsWork ? String(text) : frameControlCommandText(text)",
-    to: "const routedText = String(text)",
+    from: "const routedText = startsWork ? escapeGoalText(text) : frameControlCommandText(text)",
+    to: "const routedText = escapeGoalText(text)",
     test: "test/goal-plugin.test.js",
   },
   {
@@ -432,7 +428,7 @@ const mutants = [
     name: "bounded owner records tolerate legal short reads",
     file: "src/persistence-lease.js",
     from: "  while (bytesReadTotal < buffer.length) {",
-    to: "  if (bytesReadTotal < buffer.length) {",
+    to: "  for (let first = true; first; first = false) {",
     test: "test/persistence-lease.test.js",
   },
   {
@@ -541,10 +537,17 @@ const mutants = [
     test: "test/host-lifecycle.test.js",
   },
   {
-    name: "session storage failures remain fatal",
+    name: "a storage failure disables goals, not the whole chat",
     file: "src/goal-plugin.js",
-    from: "      } catch (error) {\n        if (!isPersistenceLeaseContendedError(error) && !isPersistenceLeaseUnavailableError(error)) throw error\n        return enterPassiveSession(sessionID, error)\n      }",
-    to: "      } catch (error) {\n        if (false) throw error\n        return enterPassiveSession(sessionID, error)\n      }",
+    from: "      return enterPassiveSession(sessionID, error)\n    })",
+    to: "      if (!isPersistenceLeaseContendedError(error) && !isPersistenceLeaseUnavailableError(error)) throw error\n      return enterPassiveSession(sessionID, error)\n    })",
+    test: "test/goal-plugin.test.js",
+  },
+  {
+    name: "a goal cannot start while its storage has failed",
+    file: "src/goal-plugin.js",
+    from: "      return enterPassiveSession(sessionID, error)\n    })",
+    to: "      return isPersistenceLeaseContendedError(error) || isPersistenceLeaseUnavailableError(error)\n        ? enterPassiveSession(sessionID, error)\n        : ACTIVE_PERSISTENCE_DISABLED\n    })",
     test: "test/goal-plugin.test.js",
   },
   {
@@ -729,6 +732,230 @@ const mutants = [
     to: "$1",
     test: "test/goal-plugin.test.js",
   },
+  {
+    name: "the turn limit stops a goal",
+    file: "src/goal-plugin.js",
+    from: "if (goal.turnCount >= goal.options.maxTurns) return",
+    to: "if (false) return",
+    test: "test/goal-plugin.test.js",
+  },
+  {
+    name: "the context token limit stops a goal",
+    file: "src/goal-plugin.js",
+    from: "if (goal.totalTokens >= goal.options.maxTokens) return",
+    to: "if (false) return",
+    test: "test/goal-plugin.test.js",
+  },
+  {
+    name: "the cost limit stops a goal",
+    file: "src/goal-plugin.js",
+    from: "if (costCap && costCap.reached) return",
+    to: "if (false) return",
+    test: "test/goal-plugin.test.js",
+  },
+  {
+    name: "cost adds up across messages",
+    file: "src/goal-plugin.js",
+    from: "next.cost += Math.max(0, current.cost - previous.cost)",
+    to: "next.cost = Math.max(next.cost, current.cost)",
+    test: "test/safety-gaps.test.js",
+  },
+  {
+    name: "paused time does not count against the time limit",
+    file: "src/goal-plugin.js",
+    from: "goal.startedAt += Math.max(0, timestamp - goal.pausedAt)",
+    to: "void 0",
+    test: "test/safety-gaps.test.js",
+  },
+  {
+    name: "every pause stops the clock",
+    file: "src/goal-plugin.js",
+    from: "  if (!goal.pausedAt) goal.pausedAt = timestamp",
+    to: "  void 0",
+    test: "test/goal-clock.test.js",
+  },
+  {
+    name: "a limit stop is saved before its handoff prompt",
+    file: "src/goal-plugin.js",
+    from: "            pushHistory(claimedGoal, \"limit\", `${limitReason}; requested a final handoff.`)\n            await persist(sessionID)",
+    to: "            pushHistory(claimedGoal, \"limit\", `${limitReason}; requested a final handoff.`)",
+    test: "test/safety-gaps.test.js",
+  },
+  {
+    name: "the budget wrap-up is saved before its prompt",
+    file: "src/goal-plugin.js",
+    from: "\"Budget threshold reached; sending final handoff prompt.\")\n          await persist(sessionID)",
+    to: "\"Budget threshold reached; sending final handoff prompt.\")",
+    test: "test/safety-gaps.test.js",
+  },
+  {
+    name: "tool use is judged by the whole turn",
+    file: "src/goal-plugin.js",
+    from: "const turnUsedTool = turnHasToolCall(messages)",
+    to: "const turnUsedTool = messageHasToolCall(latestAssistant)",
+    test: "test/turn-shape.test.js",
+  },
+  {
+    name: "a talk-only turn is not credited with an earlier turn's tools",
+    file: "src/goal-plugin.js",
+    from: "    if (role === \"user\") return false\n    if (role === \"assistant\" && !isCompaction",
+    to: "    if (role === \"assistant\" && !isCompaction",
+    test: "test/turn-shape.test.js",
+  },
+  {
+    name: "the system prompt array is edited in place",
+    file: "src/goal-plugin.js",
+    from: "if (Array.isArray(output.system)) output.system.splice(0, output.system.length, ...systemBlocks)",
+    to: "if (Array.isArray(output.system)) output.system = systemBlocks",
+    test: "test/system-prompt.test.js",
+  },
+  {
+    name: "a turn that arrives during the continuation delay is read",
+    file: "src/goal-plugin.js",
+    from: "    if (\n      refreshed.latestAssistantID !== baseline.latestAssistantID ||\n      refreshed.latestRelevantMessageID !== baseline.latestRelevantMessageID\n    ) {",
+    to: "    if (false) {",
+    test: "test/safety-gaps.test.js",
+  },
+  {
+    name: "a continuation needs a saved claim",
+    file: "src/goal-plugin.js",
+    from: "if (!claimPersisted && persistenceOptions.persistState) {",
+    to: "if (false) {",
+    test: "test/safety-gaps.test.js",
+  },
+  {
+    name: "a thinking-only turn is not a stall",
+    file: "src/goal-plugin.js",
+    from: "          !latestHasThinkingTokens &&\n",
+    to: "          true &&\n",
+    test: "test/safety-gaps.test.js",
+  },
+  {
+    name: "agent tools cannot open a new budget",
+    file: "src/goal-plugin.js",
+    from: "        continueGoalWithinBudget(goal)",
+    to: "        resetGoalBudget(goal)",
+    test: "test/agent-limits.test.js",
+  },
+  {
+    name: "agent tools cannot resume an exhausted goal",
+    file: "src/goal-plugin.js",
+    from: "    if (exhausted) {\n      return goalToolFailure(",
+    to: "    if (false) {\n      return goalToolFailure(",
+    test: "test/agent-limits.test.js",
+  },
+  {
+    name: "agent tools cannot resume a goal the user stopped",
+    file: "src/goal-plugin.js",
+    from: "    if (goal.heldByUser) {\n      return goalToolFailure(",
+    to: "    if (false) {\n      return goalToolFailure(",
+    test: "test/agent-limits.test.js",
+  },
+  {
+    name: "agent tools cannot set limits above the configured ones",
+    file: "src/goal-plugin.js",
+    from: "limits[field] = Math.min(args[field], ceiling)",
+    to: "limits[field] = args[field]",
+    test: "test/agent-limits.test.js",
+  },
+  {
+    name: "a paused goal cannot be reported complete",
+    file: "src/goal-plugin.js",
+    from: "  return goal && (!goal.stopped || goal.handoffPending) ? goal : null",
+    to: "  return goal || null",
+    test: "test/stopped-goal-reports.test.js",
+  },
+  {
+    name: "a report made in the handoff turn counts",
+    file: "src/goal-plugin.js",
+    from: "  return goal && (!goal.stopped || goal.handoffPending) ? goal : null",
+    to: "  return goal && !goal.stopped ? goal : null",
+    test: "test/stopped-goal-reports.test.js",
+  },
+  {
+    name: "update_goal needs evidence",
+    file: "src/goal-plugin.js",
+    from: "if (!evidence) return \"Completion evidence is required before a goal can be archived.\"",
+    to: "if (false) return \"\"",
+    test: "test/safety-gaps.test.js",
+  },
+  {
+    name: "a crashing verifier rejects a tool completion",
+    file: "src/goal-plugin.js",
+    from: "          } catch (error) {\n            verdict = { approved: false, reason: \"auditor error\" }",
+    to: "          } catch (error) {\n            verdict = { approved: true, reason: \"auditor error\" }",
+    test: "test/safety-gaps.test.js",
+  },
+  {
+    name: "a verdict with two answers is a rejection",
+    file: "src/goal-plugin.js",
+    from: "if (markers.length !== 1) {",
+    to: "if (markers.length < 1) {",
+    test: "test/safety-gaps.test.js",
+  },
+  {
+    name: "only a true verdict approves a marker completion",
+    file: "src/goal-plugin.js",
+    from: "              if (!verdict || verdict.approved !== true) {\n                const reason",
+    to: "              if (!verdict || !verdict.approved) {\n                const reason",
+    test: "test/safety-gaps.test.js",
+  },
+  {
+    name: "only a true verdict approves a tool completion",
+    file: "src/goal-plugin.js",
+    from: "          if (!verdict || verdict.approved !== true) {\n            const reason",
+    to: "          if (!verdict || !verdict.approved) {\n            const reason",
+    test: "test/safety-gaps.test.js",
+  },
+  {
+    name: "control words are recognized in any case",
+    file: "src/goal-plugin.js",
+    from: "args.match(/^[a-z]+/i)?.[0].toLowerCase() || \"\"",
+    to: "args.match(/^[a-z]+/)?.[0] || \"\"",
+    test: "test/command-words.test.js",
+  },
+  {
+    name: "flags on a sequence are refused",
+    file: "src/goal-plugin.js",
+    from: "const sequenceFlags = goalFlagsIn(rest)",
+    to: "const sequenceFlags = []",
+    test: "test/command-words.test.js",
+  },
+  {
+    name: "a claim from another host blocks",
+    file: "src/persistence-lease.js",
+    from: "if (owner.hostname !== localHostname) return true",
+    to: "if (owner.hostname !== localHostname) return false",
+    test: "test/safety-gaps.test.js",
+  },
+  {
+    name: "an owner that cannot be probed counts as alive",
+    file: "src/persistence-lease.js",
+    from: "    if (error?.code === \"ESRCH\") return false\n    return true",
+    to: "    return false",
+    test: "test/safety-gaps.test.js",
+  },
+  {
+    name: "a dead owner with this process's pid is reclaimed",
+    file: "src/persistence-lease.js",
+    from: "  if (claimPredatesThisProcess(owner)) return false\n",
+    to: "",
+    test: "test/persistence-lease.test.js",
+  },
+  {
+    name: "a claim this process issued is never judged stale",
+    file: "src/persistence-lease.js",
+    from: "    !issuedTokens().has(owner.token) &&\n",
+    to: "",
+    test: "test/persistence-lease.test.js",
+  },
+  {
+    name: "dispose waits for queued saves",
+    file: "src/goal-plugin.js",
+    from: "    for (const persistence of runtime.sessionPersistence.values()) {\n      await persistence.persistChain.catch(() => false)\n",
+    to: "    for (const persistence of runtime.sessionPersistence.values()) {\n",
+    test: "test/safety-gaps.test.js",
+  },
 ]
 
 try {
@@ -763,7 +990,16 @@ try {
     )
     await writeFile(path, mutated)
 
-    const result = spawnSync(process.execPath, ["--test", mutant.test], { cwd: root, encoding: "utf8" })
+    // Every test fails when the source does not parse, so a mutant with a
+    // syntax error would look killed while testing nothing.
+    const syntax = spawnSync(process.execPath, ["--check", path], { encoding: "utf8" })
+    assert.equal(syntax.status, 0, `${mutant.name}: the mutant is not valid JavaScript\n${syntax.stderr}`)
+
+    const result = spawnSync(process.execPath, ["--test", mutant.test], {
+      cwd: root,
+      encoding: "utf8",
+      timeout: MUTANT_TIMEOUT_MS,
+    })
     assert.notEqual(result.status, 0, `${mutant.name}: test suite survived the mutant`)
     await writeFile(path, original)
     console.log(`killed mutant: ${mutant.name}`)

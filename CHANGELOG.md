@@ -18,6 +18,7 @@
 - When the independent verifier cannot run on OpenCode 2 because of a global `allow` or `ask` permission rule, the message now says so. It used to blame the agent name.
 - The verification script (`npx opencode-goal-plugin`) also finds an outdated cached copy in the OpenCode 2 cache layout.
 - Docs: credit the contributors by name; give the OpenCode 2 install command and options form; say that the token budget pauses a goal at 80%, that limits are checked between turns, and that subagent and verifier spending is not counted; add a short guide for moving to the built-in `/goal`; separate the upgrade advice for OpenCode 1 and 2; correct several smaller statements.
+- Tests: 18 new tests for promises that nothing checked before (limits saved before their prompt, crashing or ambiguous verifiers, ownership of a session across computers, and others). The mutation contract grows from 94 to 126 deliberate bugs, now including the turn, token and cost limits, and rejects a mutant that is not valid JavaScript; one of the old ones was not, so it proved nothing.
 
 ## 0.11.4 — 2026-10-30
 
