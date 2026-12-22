@@ -212,29 +212,37 @@ await check("OpenCode's cached copy of the plugin is not older than this package
     join(homedir(), ".cache", "opencode"),
     process.env.LOCALAPPDATA ? join(process.env.LOCALAPPDATA, "opencode") : null,
   ].filter(Boolean)
-  const stale = []
-  for (const root of cacheRoots) {
-    const packages = join(root, "packages")
-    if (!existsSync(packages)) continue
-    for (const entry of readdirSync(packages)) {
-      // Only unpinned entries are affected; a pinned older version is a choice.
-      if (entry !== "opencode-goal-plugin" && entry !== "opencode-goal-plugin@latest") continue
-      const pkg = join(packages, entry, "node_modules", "opencode-goal-plugin", "package.json")
-      if (!existsSync(pkg)) continue
-      let cached = ""
-      try {
-        cached = String(JSON.parse(readFileSync(pkg, "utf8")).version || "")
-      } catch {
-        continue
-      }
-      if (cached && versionBelow(cached, packageVersion)) stale.push({ path: join(packages, entry), cached })
+  // Only unpinned entries are affected; a pinned older version is a choice.
+  const unpinned = ["opencode-goal-plugin", "opencode-goal-plugin@latest"]
+  const cachedVersion = (install) => {
+    try {
+      const manifest = join(install, "node_modules", "opencode-goal-plugin", "package.json")
+      return String(JSON.parse(readFileSync(manifest, "utf8")).version || "")
+    } catch {
+      return ""
     }
+  }
+  const stale = []
+  for (const path of new Set(cacheRoots.flatMap((root) => [
+    // OpenCode 1 keeps one install per entry.
+    ...unpinned.map((entry) => join(root, "packages", entry)),
+    // OpenCode 2 keeps one dated install per update and runs the newest.
+    ...unpinned.map((entry) => join(root, "npm", entry)),
+  ]))) {
+    if (!existsSync(path)) continue
+    const names = readdirSync(path)
+    const newest = names
+      .filter((name) => /^\d+$/.test(name) && !names.includes(`${name}.rejected`))
+      .sort((a, b) => Number(a) - Number(b))
+      .at(-1)
+    const cached = cachedVersion(newest ? join(path, newest) : path)
+    if (cached && versionBelow(cached, packageVersion)) stale.push({ path, cached })
   }
   if (!stale.length) return
   throw new VerificationWarning(
-    `OpenCode is running ${stale.map((s) => `${s.cached} from ${s.path}`).join(" and ")}, older than ${packageVersion}. ` +
-      `OpenCode never re-resolves an unpinned plugin: pin "opencode-goal-plugin@${packageVersion}" in opencode.json, ` +
-      "or delete that cache directory, then restart OpenCode.",
+    `OpenCode's cached copy is ${stale.map((s) => `${s.cached} in ${s.path}`).join(" and ")}, older than ${packageVersion}. ` +
+      `OpenCode does not always update an unpinned plugin: pin "opencode-goal-plugin@${packageVersion}" in opencode.json, ` +
+      "run `opencode plugin update` on OpenCode 2, or delete that cache directory, then restart OpenCode.",
   )
 })
 

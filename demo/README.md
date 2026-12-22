@@ -79,8 +79,9 @@ agent verifies the suite passes and reports evidence-backed completion.
   to confirm, and end its response with a `[goal:evidence]` line
   summarizing what it verified, followed by `[goal:complete]`. A
   `[goal:complete]` with no preceding `[goal:evidence]` is rejected by the
-  plugin and re-prompted — the agent can't just claim done, it has to show
-  its work.
+  plugin and re-prompted — the agent can't just say "done", it has to state
+  what it checked. Whether that is true is only verified if you turn on the
+  optional `completionAudit` verifier.
 - Run `/goal status` at any point to see the current goal, elapsed
   turns/time/tokens, and remaining budget (plus the accepted evidence once
   complete). Run `/goal history` to see the lifecycle events and the

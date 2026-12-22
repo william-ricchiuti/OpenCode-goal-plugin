@@ -1236,7 +1236,7 @@ test("prompt builders stay within compact deterministic budgets", () => {
   assert.ok(buildContinueMessage(goal).length <= 450)
   assert.ok(buildContinueMessage(goal, { budgetWrapup: true }).length <= 550)
   assert.ok(buildCompactionContext(goal).length <= block.length + 650)
-  assert.ok(buildAuditPrompt(goal, "done").length <= block.length + 700)
+  assert.ok(buildAuditPrompt(goal, "done").length <= block.length + 800)
 
   goal.lastCheckpoint = { summary: "a".repeat(10_000), timestamp: now }
   assert.ok(buildCompactionContext(goal).length <= block.length + 900)
@@ -6419,7 +6419,7 @@ test("missing client.app.log falls back to console.error", async () => {
   }
 })
 
-test("persistence ownership failures reject initialization without corrupting state", async () => {
+test("unusable goal storage disables goals and says why, without failing the command hook", async () => {
   const logs = []
   const hooks = await GoalPlugin(
     {
@@ -6433,14 +6433,20 @@ test("persistence ownership failures reject initialization without corrupting st
     },
     { persistState: true, stateFilePath: "/dev/null/state.json", minDelayMs: 1 },
   )
-  await assert.rejects(
-    hooks["command.execute.before"](
-      { command: "goal", sessionID: "bad-path", arguments: "ship it" },
-      { parts: [] },
-    ),
-    /EEXIST|ENOTDIR|not a directory/i,
+  const output = { parts: [] }
+  await hooks["command.execute.before"](
+    { command: "goal", sessionID: "bad-path", arguments: "ship it" },
+    output,
   )
-  assert.equal(logs.length, 0)
+  const text = output.parts.map((part) => part.text).join("\n")
+  assert.match(text, /Goal controls are unavailable because goal storage could not be opened \((EEXIST|ENOTDIR)\)/)
+  assert.doesNotMatch(text, /dev\/null/)
+  assert.equal(testInternals.currentGoal("bad-path"), null)
+  assert.equal(logs.length, 1)
+  assert.equal(logs[0].body.level, "error")
+  assert.match(logs[0].body.extra.error, /EEXIST|ENOTDIR|not a directory/i)
+  // A disk-full error carries no path of its own.
+  assert.match(logs[0].body.message, /State path: \/dev\/null\/state\.json/)
 })
 
 // ── State-path resolution (items 6.1 / 6.2) ────────────────────────────────

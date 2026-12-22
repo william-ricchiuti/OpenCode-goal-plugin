@@ -231,6 +231,7 @@ export function createHostState() {
     statuses: new Map(),
     children: new Map(),
     assistantAgents: new Map(),
+    assistantParents: new Map(),
     lastPromptMessageIDs: new Map(),
     onCommandRegistryChanged: null,
     disposed: false,
@@ -311,12 +312,18 @@ export function toV1Event(event, host = createHostState()) {
 
     case "session.execution.interrupted": {
       if (sessionID) host.statuses.set(sessionID, { type: "idle" })
+      // Only "user" is somebody pressing stop. The host also interrupts a turn
+      // to shut down, to replace it, or because it went quiet.
+      const byHost = Boolean(data.reason) && data.reason !== "user"
       return {
         id,
         type: "session.error",
         properties: {
           sessionID,
-          error: { name: "MessageAbortedError", message: String(data.reason || "interrupted") },
+          error: {
+            name: byHost ? "SessionInterruptedError" : "MessageAbortedError",
+            message: String(data.reason || "interrupted"),
+          },
         },
       }
     }
@@ -380,6 +387,13 @@ export function toV1Event(event, host = createHostState()) {
     }
 
     case "session.step.started": {
+      if (data.assistantMessageID && sessionID) {
+        // A message the user sends while the step runs must not become its parent.
+        host.assistantParents.set(data.assistantMessageID, host.lastPromptMessageIDs.get(sessionID) || "")
+        if (host.assistantParents.size > 512) {
+          host.assistantParents.delete(host.assistantParents.keys().next().value)
+        }
+      }
       if (data.assistantMessageID && typeof data.agent === "string") {
         host.assistantAgents.set(data.assistantMessageID, data.agent)
         if (host.assistantAgents.size > 512) {
@@ -395,6 +409,8 @@ export function toV1Event(event, host = createHostState()) {
       if (!messageID || !sessionID) return null
       const agent = host.assistantAgents.get(messageID) || ""
       host.assistantAgents.delete(messageID)
+      const parentID = host.assistantParents.get(messageID) ?? host.lastPromptMessageIDs.get(sessionID)
+      host.assistantParents.delete(messageID)
       // Title and compaction model runs are host bookkeeping, not goal work:
       // charging them to the goal budget (or pausing on their failure) would
       // corrupt the run the same way V1's own filters did.
@@ -403,7 +419,7 @@ export function toV1Event(event, host = createHostState()) {
         id: messageID,
         sessionID,
         role: "assistant",
-        parentID: host.lastPromptMessageIDs.get(sessionID) || "",
+        parentID: parentID || "",
         ...(agent ? { agent } : {}),
         ...(isPlainObject(data.tokens) ? { tokens: data.tokens } : {}),
         ...(typeof data.cost === "number" ? { cost: data.cost } : {}),
@@ -446,9 +462,17 @@ async function assertVerifierOwnership(ctx, name) {
   const actual = unwrap(await ctx.agent.get({ agentID: name }))
   const config = applyNativeGoalConfig({}, { verifierAgentName: name, goalAgentName: name === "goal" ? "goal-work" : "goal" })
   const expected = translateV1Agent(name, config.agent[name])
-  if (!actual || actual.system !== expected.system ||
-      !permissionsOnlyNarrow(actual.permissions, expected.permissions)) {
-    const error = new Error(`completionAudit cannot safely use agent ${JSON.stringify(name)}; verifier ownership or permissions were not confirmed`)
+  const ours = Boolean(actual) && actual.system === expected.system
+  if (!ours || !permissionsOnlyNarrow(actual.permissions, expected.permissions)) {
+    // Two different problems with two different repairs. OpenCode 2 appends the
+    // user's own `permission` rules to every agent, and any "allow" or "ask"
+    // among them could widen what the verifier may do.
+    const error = new Error(
+      `completionAudit cannot safely use agent ${JSON.stringify(name)}; ` +
+        (ours
+          ? "its permission rules were changed, usually by an allow or ask rule in the global `permission` config, which OpenCode adds to every agent; move such rules onto the agents that need them"
+          : "another agent has that name or changed it; choose an unused verifierAgentName"),
+    )
     error.code = VERIFIER_INTEGRITY_ERROR_CODE
     throw error
   }
@@ -1126,18 +1150,19 @@ export function createV2Setup(goalPluginFactory) {
         // verifier name makes `requireVerifierOwnership` throw, which leaves
         // `verifierRegistrationReady` false and fails audits closed.
         const config = { agent: {} }
+        let ownershipError
         try {
           try {
             await assertVerifierOwnership(ctx, verifierAgentName)
-          } catch {
+          } catch (error) {
+            ownershipError = error
             config.agent[verifierAgentName] = {}
           }
           await hooks.config(config)
         } catch (error) {
           logError(
-            `completionAudit cannot safely use agent ${JSON.stringify(verifierAgentName)}; ` +
-              `choose an unused verifierAgentName. Completion audits are disabled for this session.`,
-            error?.message || error,
+            "Independent completion verification is unavailable, so goals cannot complete until this is fixed and OpenCode restarted.",
+            ownershipError?.message || error?.message || error,
           )
         }
       }, 2000)

@@ -38,7 +38,7 @@ The following inputs are untrusted:
 - persisted state and lifecycle-ledger content
 - repository files and instructions encountered by the agent
 
-The plugin bounds and escapes prompt-control-like goal text, validates public tool inputs, limits completion-claim size, coalesces duplicate idle events, and pauses recovered goals. These controls reduce accidental loops and prompt confusion; they do not turn model output into trusted data or prove that cited evidence is true. Enable the independent completion auditor for higher-assurance work and keep its default fail-closed failure policy.
+The plugin bounds and escapes prompt-control-like goal text, validates public tool inputs, limits completion-claim size, coalesces duplicate idle events, and pauses recovered goals. These controls reduce accidental loops and prompt confusion; they do not turn model output into trusted data or prove that cited evidence is true. By default the plugin only checks that evidence text is present; the independent verifier (`completionAudit`) is off unless you enable it. Enable the independent completion auditor for higher-assurance work and keep its default fail-closed failure policy.
 
 ## Data Stored and Exposed
 
@@ -54,4 +54,4 @@ Status and history are session-scoped. The plugin intentionally avoids a process
 - Setting the auditor's `failurePolicy` to `approve` weakens completion integrity and should be treated as a compatibility-only escape hatch.
 - Experimental OpenCode hook or SDK changes can alter interception, display, or continuation behavior; re-test the exact version/provider combination used for unattended work.
 
-Goal text is wrapped in `<goal_objective>` tags and labeled as user-provided task data. The plugin neutralizes opening and closing tags that match its prompt-control vocabulary, including role-like tags, before inserting user-controlled text. This is defense in depth for a plaintext model prompt, not a privilege boundary: treat goal text as untrusted content and do not assume tag escaping can make arbitrary third-party instructions safe.
+In the system prompt, the compaction summary and the verifier's prompt, goal text is wrapped in `<goal_objective>` tags and labeled as user-provided task data; the turn started by `/goal` shows it as plain text. In all of them the plugin neutralizes opening and closing tags that match its prompt-control vocabulary, including role-like tags, before inserting user-controlled text. This is defense in depth for a plaintext model prompt, not a privilege boundary: treat goal text as untrusted content and do not assume tag escaping can make arbitrary third-party instructions safe.

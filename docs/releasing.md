@@ -9,8 +9,8 @@ artifact after all checks pass.
 1. Start from a clean branch based on `main`.
 2. Update the version in `package.json` and `package-lock.json` together, and
    every pinned `opencode-goal-plugin@X.Y.Z` in `README.md`, `docs/compatibility.md`,
-   `examples/opencode.json` and `examples/opencode.v2.json` (OpenCode never
-   refreshes an unpinned plugin, so the docs must show a pin; `git grep -n
+   `examples/opencode.json` and `examples/opencode.v2.json` (OpenCode does not
+   reliably refresh an unpinned plugin, so the docs must show a pin; `git grep -n
    'opencode-goal-plugin@'` finds them all).
 3. Move relevant entries from `Unreleased` into a dated changelog section.
 4. Run `npm ci` followed by `npm run release:check`.

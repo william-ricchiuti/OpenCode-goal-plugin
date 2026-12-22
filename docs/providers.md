@@ -46,6 +46,9 @@ isolated project, HOME, and XDG directories while loading the exact 0.6.2
 source by `file://` URL. Persisted state, ledger entries, and file contents
 were checked independently of the model's prose.
 
+The `ses_…` names below identify sessions on the test machine. They are kept as
+labels for the maintainer's own records and cannot be opened.
+
 | Scenario | Result | Evidence |
 |---|---|---|
 | Normal completion | ✅ Pass | `ses_0b021d93affeCsNvWkmJWwZzF2`: fixed an intentionally failing project, reran 2/2 tests, and completed with structured evidence. |
@@ -67,11 +70,8 @@ Some backends (notably certain Qwen deployments on vLLM, and several
 Llama.cpp/Mistral chat templates) reject a `system` role message that isn't
 the very first message in the conversation, with an error like `"System
 message must be at the beginning."` opencode-goal-plugin's
-`experimental.chat.system.transform` hook, on hosts that invoke it, merges the
-goal continuation block into the primary system entry instead of appending a
-separate one, which avoids this. OpenCode 1.17.15 and 1.18.10 do not invoke that
-experimental hook; command control on those releases uses the self-contained
-reporting frame described above. The merge behavior is covered by regression tests in
+`experimental.chat.system.transform` hook merges the goal block into the primary
+system entry instead of appending a separate one, which avoids this. The merge behavior is covered by regression tests in
 [`test/goal-plugin.test.js`](../test/goal-plugin.test.js) and does not
 require any provider-specific configuration.
 

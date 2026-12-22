@@ -71,7 +71,11 @@ export interface CompletionAuditContext {
   goal: Readonly<GoalAuditSnapshot>
   /** The OpenCode session ID the goal belongs to. */
   sessionID: string
-  /** The assistant's latest response text, containing the `[goal:evidence]`/`[goal:complete]` claim. */
+  /**
+   * The completion claim: the assistant's latest response with its
+   * `[goal:evidence]`/`[goal:complete]` markers, or the summary and evidence
+   * passed to the `goal_complete` tool.
+   */
   latestText: string
 }
 
@@ -79,8 +83,8 @@ export interface CompletionAuditContext {
 export interface CompletionAuditorOptions {
   /**
    * How long, in milliseconds, the built-in auditor waits for a verdict from
-   * its child OpenCode session. A timeout rejects the audit and pauses the
-   * goal. Operational failures follow {@link failurePolicy}.
+   * its child OpenCode session. A timeout counts as an operational failure and
+   * follows {@link failurePolicy}.
    * @default 120000
    */
   timeoutMs?: number
@@ -138,7 +142,8 @@ export interface GoalPluginOptions {
    * Maximum cumulative API cost, in US dollars, a goal may incur before it is
    * paused for exceeding limits. Uses the cost OpenCode reports on assistant
    * messages, so enforcement depends on provider cost metadata and one
-   * response may overshoot the cap; an unknown cost never trips it.
+   * turn may overshoot the cap by any amount, because limits are checked
+   * between turns; an unknown cost never trips it.
    * `/goal resume` opens a fresh budget window. Overridable per-goal with
    * `--max-cost`. `0` disables the cap.
    * @default 0
@@ -208,7 +213,8 @@ export interface GoalPluginOptions {
   /**
    * Fraction (between 0 and 1, exclusive) of the context token budget at
    * which the plugin sends a one-time "wrap up" prompt nudging the model to
-   * finish before the hard limit is hit. Turn and duration limits use the
+   * finish, and pauses the goal. With the default 200,000-token budget that is
+   * 160,000 tokens. Turn and duration limits use the
    * `warn*Remaining` warnings instead.
    * @default 0.8
    */
@@ -335,6 +341,8 @@ export interface GoalPluginOptions {
    * and create one when none is live, but only the user, through the slash
    * command, can replace, edit, or clear a goal. Refusals are returned as tool
    * results (an `agent_authority` failure envelope for `goal_set`).
+   * In both modes agent tools cannot reset limits, resume a goal the user
+   * stopped, or set limits looser than the configured ones.
    * @default "full"
    */
   agentGoalAuthority?: "full" | "status"

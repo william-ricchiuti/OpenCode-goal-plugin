@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { constants as fsConstants, promises as fs } from "node:fs"
 import { hostname } from "node:os"
 import { dirname, join } from "node:path"
+import { isMainThread } from "node:worker_threads"
 
 export const PERSISTENCE_LEASE_CONTENDED = "GOAL_PERSISTENCE_LEASE_CONTENDED"
 const LEASE_PROTOCOL_VERSION = 2
@@ -237,8 +238,37 @@ async function readOwner(lockPath) {
   return record.status === "valid" ? record.owner : null
 }
 
+// A plugin reload evaluates this module again in the same process, so the tokens
+// this process issued live on the global object, not in module scope.
+const ISSUED_TOKENS_KEY = Symbol.for("opencode-goal-plugin.issued-lease-tokens")
+
+function issuedTokens() {
+  return (globalThis[ISSUED_TOKENS_KEY] ||= new Set())
+}
+
+const PROCESS_START_TOLERANCE_MS = 10_000
+
+// A claim can name this very process and still belong to a dead one: a container
+// that is killed and restarted keeps its hostname and hands out the same pid.
+// "This pid is alive" is then always true, and the session would stay locked for
+// good. Such a claim was written before this process started and was never issued
+// here. Require both, so a clock step alone cannot expose a live claim. A worker
+// thread has its own globals, and in Bun its own uptime, so it cannot tell and
+// leaves the claim alone.
+function claimPredatesThisProcess(owner, uptimeMs = process.uptime() * 1000) {
+  return (
+    isMainThread &&
+    owner.pid === process.pid &&
+    !issuedTokens().has(owner.token) &&
+    Number.isFinite(owner.createdAt) &&
+    owner.createdAt > 0 &&
+    owner.createdAt < Date.now() - uptimeMs - PROCESS_START_TOLERANCE_MS
+  )
+}
+
 function ownerIsBlocking(owner, localHostname) {
   if (owner.hostname !== localHostname) return true
+  if (claimPredatesThisProcess(owner)) return false
   return processIsAlive(owner.pid) !== false
 }
 
@@ -559,7 +589,10 @@ function createLease(
           owner: { ...owner },
         })
         const removed = await removeUniqueClaim(claimPath)
-        if (removed) released = true
+        if (removed) {
+          released = true
+          issuedTokens().delete(owner.token)
+        }
         return removed
       } finally {
         releasing = false
@@ -620,6 +653,7 @@ async function acquirePersistenceLeaseWithHooks(
     }
     const claimPath = join(claimDirectoryPath, claimNameFor(owner.token))
     let claimPublished = false
+    issuedTokens().add(owner.token)
     try {
       await beforeOwnerWrite?.({
         lockPath,
@@ -677,6 +711,7 @@ export const persistenceLeaseInternals = Object.freeze({
   acquirePersistenceLeaseWithHooks,
   claimDirectoryPathFor,
   claimNameFor,
+  claimPredatesThisProcess,
   inspectLegacyGuard,
   inspectClaims,
   legacyGuardMtimeIsSafe,

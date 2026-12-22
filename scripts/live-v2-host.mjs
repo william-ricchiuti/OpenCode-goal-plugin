@@ -7,7 +7,7 @@ import { join, resolve } from "node:path"
 import { pathToFileURL, fileURLToPath } from "node:url"
 import { createHash } from "node:crypto"
 const runtimeRoot = process.env.OPENCODE_V2_RUNTIME_DIR
-assert.ok(runtimeRoot, "Set OPENCODE_V2_RUNTIME_DIR to an isolated installation of @opencode/cli@2.0.16 and @opencode/plugin@2.0.16; see docs/compatibility.md")
+assert.ok(runtimeRoot, "Set OPENCODE_V2_RUNTIME_DIR to an isolated installation of one of the OpenCode 2 releases listed in the compatibility table (@opencode/cli and @opencode/plugin at the same version); see docs/compatibility.md")
 const { make } = await import(pathToFileURL(resolve(runtimeRoot, "node_modules/@opencode/client/dist/promise/client.js")))
 
 const source = process.env.OPENCODE_GOAL_PLUGIN_SOURCE || fileURLToPath(new URL("../src/goal-plugin.js", import.meta.url))

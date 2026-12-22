@@ -1,6 +1,6 @@
 # Contributing
 
-**This project is in maintenance mode.** OpenCode ships a built-in `/goal` as of v2.2.1, so this plugin accepts bug and security fixes only; feature requests and feature pull requests will be closed. If you depend on behavior the built-in command lacks, fork it: the code is MIT and every check below runs offline.
+**This project is in maintenance mode.** OpenCode ships a built-in `/goal` as of v2.2.1, so this plugin accepts bug and security fixes only; feature requests and feature pull requests will be closed. If you depend on behavior the built-in command lacks, fork it: the code is MIT and no check below calls a model. `type:check`, `smoke:packed-host` and `smoke:packed-tools` install packages from npm, so they need a network connection; the rest run offline.
 
 ## Development
 
@@ -26,7 +26,7 @@ npm run check
 npm run pack:check
 ```
 
-For behavior changes, add or update tests in `test/goal-plugin.test.js`.
+For behavior changes, add or update tests in `test/`. When a test plays a model turn, use `test/support/step-host.js`: like OpenCode, it writes one assistant message per step.
 
 ## OpenCode Compatibility
 
