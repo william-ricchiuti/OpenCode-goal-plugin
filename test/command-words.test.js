@@ -14,6 +14,8 @@ test("control words work in any case and with a filler word", async (t) => {
   for (const [input, expected] of [
     ["Pause", /Goal paused: ship it/],
     ["pause now", /already paused/],
+    ["pause for now", /already paused/],
+    ["Pause the current goal", /already paused/],
     ["STATUS", /Active goal: ship it/],
     ["status?", /Active goal: ship it/],
     ["History", /Goal history for: ship it/],

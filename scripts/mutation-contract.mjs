@@ -956,6 +956,62 @@ const mutants = [
     to: "    for (const persistence of runtime.sessionPersistence.values()) {\n",
     test: "test/safety-gaps.test.js",
   },
+  {
+    name: "paused chat is not charged to the goal",
+    file: "src/goal-plugin.js",
+    from: "if (goal.stopped && !goal.handoffPending && !goal.messageIDs.has(currentMessageID)) {",
+    to: "if (false) {",
+    test: "test/agent-limits.test.js",
+  },
+  {
+    name: "a request timeout is not the user stopping the goal",
+    file: "src/goal-plugin.js",
+    from: "    byUser: name === \"MessageAbortedError\",",
+    to: "    byUser: aborted,",
+    test: "test/agent-limits.test.js",
+  },
+  {
+    name: "a host shutdown is not the user stopping the goal",
+    file: "src/v2-bridge.js",
+    from: "const byHost = Boolean(data.reason) && data.reason !== \"user\"",
+    to: "const byHost = false",
+    test: "test/agent-limits.test.js",
+  },
+  {
+    name: "the 80% context threshold binds agent resumes",
+    file: "src/goal-plugin.js",
+    from: "  return goal.totalTokens >= wrapupAt ?",
+    to: "  return false ?",
+    test: "test/agent-limits.test.js",
+  },
+  {
+    name: "a promoted goal is no longer held",
+    file: "src/goal-plugin.js",
+    from: "  next.heldByUser = false\n",
+    to: "",
+    test: "test/agent-limits.test.js",
+  },
+  {
+    name: "title and compaction prompts stay free of the goal",
+    file: "src/goal-plugin.js",
+    from: "if (HELPER_PROMPT.test(String(systemBlocks[0] || \"\"))) return",
+    to: "",
+    test: "test/system-prompt.test.js",
+  },
+  {
+    name: "/goal resume wins over a handoff report under review",
+    file: "src/goal-plugin.js",
+    from: "const judgingHandoff = handoffsUnderReview.has(goal)",
+    to: "const judgingHandoff = false",
+    test: "test/stopped-goal-reports.test.js",
+  },
+  {
+    name: "/goal pause ends the handoff turn",
+    file: "src/goal-plugin.js",
+    from: "        goal.heldByUser = true\n        goal.handoffPending = false\n",
+    to: "        goal.heldByUser = true\n",
+    test: "test/stopped-goal-reports.test.js",
+  },
 ]
 
 try {

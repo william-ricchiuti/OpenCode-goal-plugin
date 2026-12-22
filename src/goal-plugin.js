@@ -208,7 +208,7 @@ const SEQUENCE_COMMANDS = ["sequence", "sisyphus"]
 const BARE_COMMANDS = new Set(["status", "history", "list", "resume", ...PAUSE_COMMANDS, ...CLEAR_COMMANDS])
 // Words that can follow a control word without making it an objective, as in
 // "pause now", "resume please" or "status?".
-const COMMAND_FILLER = /^(?:\s+(?:now|please|it|this|that|all|everything|goal|goals|the))*\s*[.!?]*$/i
+const COMMAND_FILLER = /^(?:\s+(?:now|please|for|it|this|that|all|everything|my|current|goal|goals|the|work|working|again))*\s*[.!?]*$/i
 
 // The control word that `args` stands for, or "" when it is an objective.
 // "stop the memory leak" and "clear the cache" are objectives.
@@ -607,6 +607,7 @@ function terminalEvent(event) {
     return {
       sessionID: getSessionID(event),
       stopReason: "permission rejected",
+      byUser: true,
       status: "Goal paused after a permission request was rejected.",
       history: "Paused after OpenCode reported a rejected permission request.",
     }
@@ -622,11 +623,22 @@ function terminalEvent(event) {
 
   const name = String(error?.name || error?.data?.name || "")
   const message = String(error?.message || error?.data?.message || "")
+  if (name === "SessionInterruptedError") {
+    return {
+      sessionID: getSessionID(event),
+      stopReason: "session interrupted",
+      status: `Goal paused because OpenCode ended the turn (${summarizeText(message, 40)}).`,
+      history: `Paused after OpenCode ended the active turn (${summarizeText(message, 40)}).`,
+    }
+  }
   const aborted = name === "MessageAbortedError" || /\babort(?:ed)?\b/i.test(`${name} ${message}`)
   const summary = summarizeText(`${name}${message ? `: ${message}` : ""}`, 240) || "unknown provider error"
   return {
     sessionID: getSessionID(event) || messageSessionID(messageInfoFromEvent(event)),
     stopReason: aborted ? "user interrupted" : "provider error",
+    // Request timeouts also talk about aborting; only the host's own error name
+    // says that somebody stopped the turn.
+    byUser: name === "MessageAbortedError",
     status: aborted
       ? "Goal paused after user interruption."
       : `Goal paused after a terminal provider error: ${summary}`,
@@ -1093,6 +1105,9 @@ function lastKnownActivity(goal, now = Date.now()) {
   return Math.min(latest, now)
 }
 
+// How the prompts of OpenCode 1's title and compaction agents begin (1.17.15 to 1.19.6).
+const HELPER_PROMPT = /^\s*You are (?:a title generator|an? (?:anchored )?context summarization (?:agent|assistant))\b/
+
 function pauseGoalClock(goal, timestamp = Date.now()) {
   if (!goal.pausedAt) goal.pausedAt = timestamp
 }
@@ -1123,6 +1138,8 @@ function promoteNextOrderedGoal(sessionID) {
   next.stopped = false
   next.stopReason = ""
   next.blockedReason = ""
+  next.heldByUser = false
+  next.handoffPending = false
   resumeGoalClock(next)
   next.skipNextTerminalCheck = true
   next.lastStatus = "Promoted as the next ordered goal."
@@ -4702,7 +4719,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       // turn passive mode back into the session-wide hang it is meant to
       // prevent, and the contained rejection avoids an unhandled promise.
       void (storageFailure
-        ? logPluginError(client, warning, error)
+        ? logPluginError(client, `${warning} State path: ${sessionPathsFor(persistenceOptions, sessionID).stateFilePath}`, error)
         : logPluginWarning(client, warning)
       ).catch(() => {})
     }
@@ -4930,9 +4947,12 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
     }
   }
 
+  // Goals whose final handoff report an idle handler is judging right now.
+  const handoffsUnderReview = new WeakSet()
+
   const pauseActiveGoal = async (
     sessionID,
-    { stopReason: reason, status, history, abortAccepted = false },
+    { stopReason: reason, status, history, byUser = false, abortAccepted = false },
   ) => {
     const goal = goalStates.get(sessionID)
     if (!goal) return false
@@ -4947,7 +4967,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
     goal.stopped = true
     pauseGoalClock(goal)
     goal.stopReason = reason
-    if (USER_STOP_REASONS.has(reason)) goal.heldByUser = true
+    if (byUser) goal.heldByUser = true
     goal.lastStatus = `${status} Run /${commandName} resume to continue.`
     goal.continuationClaim = null
     pushHistory(goal, "paused", history)
@@ -5636,6 +5656,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         const alreadyPaused = goal.stopped && goal.stopReason === "paused"
         const newlyHeld = !goal.heldByUser
         goal.heldByUser = true
+        goal.handoffPending = false
         if (alreadyPaused) {
           // The agent may have paused it first; the user's pause still has to stick.
           if (newlyHeld) await persist(sessionID)
@@ -5669,9 +5690,15 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           replaceCommandOutputText(output, `No active goal. Set one with \`/${commandName} <condition>\`.`)
           return
         }
-        if (!goal.stopped) {
+        // While a handoff report is being judged the goal only looks as if it runs.
+        const judgingHandoff = handoffsUnderReview.has(goal)
+        if (!goal.stopped && !judgingHandoff) {
           replaceCommandOutputText(output, "Goal is already running.")
           return
+        }
+        if (judgingHandoff) {
+          currentRuntime().continuationControllers.get(sessionID)?.abort()
+          activeContinues.delete(sessionID)
         }
 
         resetGoalBudget(goal)
@@ -6270,6 +6297,14 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         // not re-inflate totalTokens.
         if (seenTokens.has(currentMessageID) && !goal.messageIDs.has(currentMessageID)) return
 
+        // What the user does while the goal is paused is not the goal's spending.
+        // Remember the message so that a late update cannot charge it after a
+        // resume. A step the goal had already started still counts.
+        if (goal.stopped && !goal.handoffPending && !goal.messageIDs.has(currentMessageID)) {
+          setBoundedMessageValue(seenTokens, currentMessageID, totalTokensForMessage(message))
+          return
+        }
+
         let changed = false
         const currentOutputTokens = outputTokensForMessage(message)
         const previousOutputTokens = seenOutputTokens.get(currentMessageID) || 0
@@ -6433,6 +6468,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         // again on the way out unless they recorded an outcome.
         handoffStop = { stopReason: goal.stopReason, lastStatus: goal.lastStatus }
         goal.stopped = false
+        handoffsUnderReview.add(goal)
         commandMessages = handoffMessages
       }
       const goalID = goal.goalId
@@ -7177,6 +7213,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         // the goal completed) and a new handler has since set a fresh token,
         // we must not clobber the new handler's guard.
         if (activeContinues.get(sessionID) === continueToken) activeContinues.delete(sessionID)
+        handoffsUnderReview.delete(goal)
         if (handoffStop && currentGoal(sessionID, goalID, runID) === goal && !goal.stopped) {
           Object.assign(goal, handoffStop, { stopped: true })
         }
@@ -7197,6 +7234,10 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       if (!goal && !commandGuarded) return
       const blockID = goal?.goalId || `command-${activeCommandTurn.id}`
       const systemBlocks = Array.isArray(output.system) ? [...output.system] : []
+      // OpenCode 1 also runs this hook for the calls that write the session title
+      // and the compaction summary, without naming the agent. "Keep working on the
+      // goal" does not belong there; the compaction hook adds the goal itself.
+      if (HELPER_PROMPT.test(String(systemBlocks[0] || ""))) return
       if (systemBlocks.some((block) => systemBlockContainsGoal(block, blockID))) return
 
       // Only static content here — volatile fields (limit warnings, turn counters,

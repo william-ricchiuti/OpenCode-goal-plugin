@@ -6445,6 +6445,8 @@ test("unusable goal storage disables goals and says why, without failing the com
   assert.equal(logs.length, 1)
   assert.equal(logs[0].body.level, "error")
   assert.match(logs[0].body.extra.error, /EEXIST|ENOTDIR|not a directory/i)
+  // A disk-full error carries no path of its own.
+  assert.match(logs[0].body.message, /State path: \/dev\/null\/state\.json/)
 })
 
 // ── State-path resolution (items 6.1 / 6.2) ────────────────────────────────

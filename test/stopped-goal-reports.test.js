@@ -72,6 +72,7 @@ test("a human message ends the handoff turn", async (t) => {
   const host = await hostFor(t)
   await limits["turn limit"](host)
   await host.user("never mind, explain the parser")
+  assert.equal((await host.tool("goal_complete", { summary: "x" })).ok, false)
   await host.turn({ text: DONE })
   assert.match(await host.status(), /State: paused/)
   assert.equal((await host.tool("goal_complete", { summary: "x" })).ok, false)
@@ -99,4 +100,30 @@ test("a Plan-held goal cannot be completed by tool", async (t) => {
   await host.user("what is the plan?")
   assert.equal((await host.tool("goal_complete", { summary: "all done" })).ok, false)
   assert.match(await host.status(), /Stopped: plan agent active/)
+})
+
+test("/goal pause ends the handoff turn", async (t) => {
+  const host = await hostFor(t)
+  await limits["turn limit"](host)
+  await host.hooks["command.execute.before"]({ command: "goal", sessionID: host.sessionID, arguments: "pause" }, { parts: [] })
+  assert.equal((await host.tool("goal_complete", { summary: "x" })).ok, false)
+})
+
+test("/goal resume works while the verifier is still judging a handoff report", async (t) => {
+  let judge
+  const host = await hostFor(t, { auditor: () => new Promise((resolve) => { judge = resolve }) })
+  await limits["turn limit"](host)
+  await host.step({ text: DONE })
+  const idle = host.idle()
+  while (!judge) await new Promise((resolve) => setTimeout(resolve, 1))
+
+  assert.match(await host.command("resume"), /Goal resumed with fresh limits/)
+  judge({ approved: false, reason: "docs missing" })
+  await idle
+  assert.match(await host.status(), /State: active/)
+
+  // The old verdict must not have left the resumed goal without a driver.
+  const sent = host.prompts.length
+  await host.turn(...working)
+  assert.equal(host.prompts.length, sent + 1)
 })

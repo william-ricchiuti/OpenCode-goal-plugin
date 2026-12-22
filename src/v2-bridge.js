@@ -311,12 +311,18 @@ export function toV1Event(event, host = createHostState()) {
 
     case "session.execution.interrupted": {
       if (sessionID) host.statuses.set(sessionID, { type: "idle" })
+      // Only "user" is somebody pressing stop. The host also interrupts a turn
+      // to shut down, to replace it, or because it went quiet.
+      const byHost = Boolean(data.reason) && data.reason !== "user"
       return {
         id,
         type: "session.error",
         properties: {
           sessionID,
-          error: { name: "MessageAbortedError", message: String(data.reason || "interrupted") },
+          error: {
+            name: byHost ? "SessionInterruptedError" : "MessageAbortedError",
+            message: String(data.reason || "interrupted"),
+          },
         },
       }
     }

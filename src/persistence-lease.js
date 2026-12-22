@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto"
 import { constants as fsConstants, promises as fs } from "node:fs"
 import { hostname } from "node:os"
 import { dirname, join } from "node:path"
+import { isMainThread } from "node:worker_threads"
 
 export const PERSISTENCE_LEASE_CONTENDED = "GOAL_PERSISTENCE_LEASE_CONTENDED"
 const LEASE_PROTOCOL_VERSION = 2
@@ -251,9 +252,12 @@ const PROCESS_START_TOLERANCE_MS = 10_000
 // that is killed and restarted keeps its hostname and hands out the same pid.
 // "This pid is alive" is then always true, and the session would stay locked for
 // good. Such a claim was written before this process started and was never issued
-// here. Require both, so a clock step alone cannot expose a live claim.
+// here. Require both, so a clock step alone cannot expose a live claim. A worker
+// thread has its own globals, and in Bun its own uptime, so it cannot tell and
+// leaves the claim alone.
 function claimPredatesThisProcess(owner, uptimeMs = process.uptime() * 1000) {
   return (
+    isMainThread &&
     owner.pid === process.pid &&
     !issuedTokens().has(owner.token) &&
     Number.isFinite(owner.createdAt) &&

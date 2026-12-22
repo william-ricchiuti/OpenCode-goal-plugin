@@ -241,7 +241,7 @@ await check("OpenCode's cached copy of the plugin is not older than this package
   if (!stale.length) return
   throw new VerificationWarning(
     `OpenCode's cached copy is ${stale.map((s) => `${s.cached} in ${s.path}`).join(" and ")}, older than ${packageVersion}. ` +
-      `An unpinned plugin stays on the version it was first installed with: pin "opencode-goal-plugin@${packageVersion}" in opencode.json, ` +
+      `OpenCode does not always update an unpinned plugin: pin "opencode-goal-plugin@${packageVersion}" in opencode.json, ` +
       "run `opencode plugin update` on OpenCode 2, or delete that cache directory, then restart OpenCode.",
   )
 })

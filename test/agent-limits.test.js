@@ -3,6 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
+import { testInternals } from "../src/goal-plugin.js"
+import { createHostState, toV1Event } from "../src/v2-bridge.js"
 import { createStepHost } from "./support/step-host.js"
 
 async function hostFor(t, options) {
@@ -156,3 +158,87 @@ test("without a configured cost cap a tool may still add one", async (t) => {
   assert.equal(result.message, "New active goal: ship it")
   assert.match(await host.status(), /\/\$5\.00/)
 })
+
+test("what the user spends while the goal is paused is not charged to it", async (t) => {
+  const host = await createStepHost()
+  t.after(() => host.dispose())
+  await host.command("ship it --max-cost 1")
+  await host.turn({ tool: "edit", cost: 0.01 }, { text: "Working." })
+  await host.user("wait, explain this file first")
+  await host.turn({ text: "It parses dates.", cost: 1.5, tokens: { input: 170_000 } })
+  await host.user("ok, resume the goal")
+  assert.equal((await host.tool("goal_resume")).ok, true)
+
+  const goal = testInternals.currentGoal(host.sessionID)
+  assert.ok(goal.usage.cost < 0.02, `charged $${goal.usage.cost}`)
+  // Its own spending still counts from here on.
+  await host.step({ tool: "edit", cost: 0.5 })
+  assert.ok(goal.usage.cost > 0.5)
+})
+
+test("an agent cannot resume past the 80% context threshold", async (t) => {
+  const host = await createStepHost()
+  t.after(() => host.dispose())
+  await host.command("ship it")
+  const tokens = { input: 165_000 }
+  await host.turn({ tool: "edit", tokens }, { text: "Working.", tokens })
+  await host.turn({ text: "Handoff: tests remain.", tokens })
+  await host.user("carry on")
+  const refused = await host.tool("goal_resume")
+  assert.equal(refused.error, "limit_reached")
+  assert.match(refused.message, /160,000 tokens/)
+})
+
+for (const { name, error, held } of [
+  { name: "Esc", error: { name: "MessageAbortedError", data: { message: "Aborted" } }, held: true },
+  { name: "a request timeout", error: { name: "APIError", data: { message: "The operation was aborted due to timeout" } }, held: false },
+]) {
+  test(`${name} ${held ? "counts" : "does not count"} as the user stopping the goal`, async (t) => {
+    const host = await createStepHost()
+    t.after(() => host.dispose())
+    await host.command("ship it")
+    await host.event("session.error", { error })
+    await host.user("please resume the goal")
+    const result = await host.tool("goal_resume")
+    assert.equal(result.error, held ? "held_by_user" : undefined)
+  })
+}
+
+for (const [reason, expected] of [["user", "held_by_user"], ["shutdown", undefined], ["superseded", undefined], ["inactivity", undefined]]) {
+  test(`on OpenCode 2 an interruption for "${reason}" ${expected ? "holds" : "does not hold"} the goal for the user`, async (t) => {
+    const host = await createStepHost()
+    t.after(() => host.dispose())
+    await host.command("ship it")
+    const event = toV1Event(
+      { id: `e-${reason}`, type: "session.execution.interrupted", data: { sessionID: host.sessionID, reason } },
+      createHostState(),
+    )
+    await host.hooks.event({ event })
+    assert.match(await host.status(), expected ? /Stopped: user interrupted/ : /Stopped: session interrupted/)
+    await host.user("please resume the goal")
+    assert.equal((await host.tool("goal_resume")).error, expected)
+  })
+}
+
+for (const [name, release] of Object.entries({
+  "the sequence promotes it": async (host) => {
+    await host.command("focus 2")
+    await host.tool("goal_complete", { summary: "done" })
+  },
+  "/goal focus picks it": async (host) => {
+    await host.command("focus 2")
+    await host.command("focus 1")
+  },
+  "/goal edit revises it": (host) => host.command("edit first, revised"),
+})) {
+  test(`a goal the user paused is free again once ${name}`, async (t) => {
+    const host = await createStepHost()
+    t.after(() => host.dispose())
+    await host.command("sequence first; second")
+    await host.command("pause")
+    await release(host)
+    await host.user("have a break, then go on")
+    await host.tool("goal_pause")
+    assert.equal((await host.tool("goal_resume")).error, undefined)
+  })
+}

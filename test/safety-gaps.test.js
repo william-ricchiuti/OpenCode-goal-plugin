@@ -164,14 +164,14 @@ test("dispose keeps the session's claim until a queued save has finished", async
 /* -------------------------------- continuing -------------------------------- */
 
 test("a turn that arrives during the delay between continuations is read, not talked over", async () => {
-  const host = await createStepHost({ options: { minDelayMs: 60 } })
+  const host = await createStepHost({ options: { minDelayMs: 1_000 } })
   await host.command("ship it")
   await host.turn({ tool: "bash" }, { text: "First part done." })
   assert.equal(host.prompts.length, 1)
   await host.step({ tool: "bash" })
   await host.step({ text: "Second part done." })
   const idle = host.idle()
-  await wait(15)
+  await wait(50)
   host.step({ text: "[goal:evidence] ran the tests\n[goal:complete]" })
   await idle
   assert.equal(host.prompts.length, 1)

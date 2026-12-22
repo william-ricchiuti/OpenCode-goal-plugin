@@ -59,6 +59,19 @@ for (const [name, stop] of [
   })
 }
 
+test("/goal edit starts the clock again, so the time limit still applies", async (t) => {
+  const clock = movableClock(t)
+  const host = await createStepHost()
+  t.after(() => host.dispose())
+  await host.command("ship it")
+  await host.command("pause")
+  await host.command("edit ship it with docs")
+  clock.advance(HOUR)
+  assert.match(await host.status(), /Elapsed: 3600s\/900s/)
+  await host.turn({ tool: "edit" }, { text: "Docs added." })
+  assert.match(await host.status(), /Stopped: max duration reached/)
+})
+
 test("time while OpenCode was closed is not charged to a recovered goal", async (t) => {
   const clock = movableClock(t)
   const directory = await mkdtemp(join(tmpdir(), "goal-clock-"))

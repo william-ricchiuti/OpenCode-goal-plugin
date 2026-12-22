@@ -26,3 +26,17 @@ test("a paused goal's hold notice reaches the same array", async (t) => {
 
   assert.match((await host.systemPrompt())[0], /<goal_state>paused<\/goal_state>/)
 })
+
+// OpenCode 1 runs the same hook for these calls and does not say which agent it is.
+for (const prompt of [
+  "You are a title generator. You output ONLY a thread title. Nothing else.",
+  "You are an anchored context summarization assistant for coding sessions.",
+  "You are a context summarization agent. You are given a conversation between a user and an agent.",
+]) {
+  test(`the goal stays out of the prompt that begins "${prompt.slice(0, 40)}"`, async (t) => {
+    const host = await createStepHost()
+    t.after(() => host.dispose())
+    await host.command("ship it")
+    assert.deepEqual(await host.systemPrompt([prompt]), [prompt])
+  })
+}
