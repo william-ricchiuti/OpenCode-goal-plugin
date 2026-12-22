@@ -1326,6 +1326,7 @@ function exhaustedBudget(goal) {
 // agent tool may do; opening a new window is the user's call (resetGoalBudget).
 function continueGoalWithinBudget(goal) {
   goal.runId = randomUUID()
+  goal.handoffPending = false
   resumeGoalClock(goal)
   goal.noProgressTurns = 0
   goal.noToolCallTurns = 0
@@ -1346,6 +1347,7 @@ function resetGoalBudget(goal) {
   // reject stale handlers from the previous budget window.
   goal.runId = randomUUID()
   goal.heldByUser = false
+  goal.handoffPending = false
   goal.startedAt = Date.now()
   goal.pausedAt = 0
   goal.turnCount = 0
@@ -1386,6 +1388,14 @@ function activeGoal(sessionID, goalID, runID) {
   const goal = currentGoal(sessionID, goalID, runID)
   if (!goal || goal.stopped) return null
   return goal
+}
+
+// A goal that may still record an outcome: a running one, or one stopped at a
+// limit whose final handoff turn is under way. That turn is asked to report
+// completion or a blocker, so its answer has to count.
+function reportableGoal(sessionID, goalID, runID) {
+  const goal = currentGoal(sessionID, goalID, runID)
+  return goal && (!goal.stopped || goal.handoffPending) ? goal : null
 }
 
 function toPositiveInteger(value, fallback) {
@@ -3315,6 +3325,9 @@ function buildGoalState(sessionID, condition, options, meta = {}, lastStatus = "
     // Set when the user stopped this goal (`/goal pause`, Esc, a rejected
     // permission). Agent tools may not undo that.
     heldByUser: false,
+    // True from sending the final handoff prompt until that turn ends. Not
+    // restored after a restart, when there is no such turn to wait for.
+    handoffPending: false,
     promptFailures: 0,
     formatFailures: 0,
     compactionEpoch: 0,
@@ -3403,6 +3416,11 @@ function buildAgentToolHandlers({
       )
     }
     return null
+  }
+
+  function stoppedGoalMessage(goal, action) {
+    const state = goalDisplayState(goal)
+    return `Cannot ${action} this goal: it is ${state} (${goal.stopReason || "stopped"}). Resume it first, or ask the user to run /${commandName} resume.`
   }
 
   // A tool-set goal may be tighter than the configured limits, never looser.
@@ -3605,12 +3623,13 @@ function buildAgentToolHandlers({
           return `Completion evidence must be ${MAX_LEGACY_EVIDENCE_LENGTH} characters or fewer.`
         const auditedGoalID = goal.goalId
         const auditedRunID = goal.runId
+        if (!reportableGoal(sessionID, auditedGoalID, auditedRunID)) return stoppedGoalMessage(goal, "complete")
         if (auditMessagesEnabled) {
           await announceAudit(
             sessionID,
             "Auditing goal completion: checking submitted evidence before archiving.",
           )
-          const goalAfterAnnouncement = activeGoal(sessionID, auditedGoalID, auditedRunID)
+          const goalAfterAnnouncement = reportableGoal(sessionID, auditedGoalID, auditedRunID)
           if (!goalAfterAnnouncement) {
             return "Completion audit finished after the goal changed; completion was not recorded."
           }
@@ -3627,7 +3646,7 @@ function buildAgentToolHandlers({
           } catch (error) {
             verdict = { approved: false, reason: "auditor error" }
           }
-          const auditedGoal = activeGoal(sessionID, auditedGoalID, auditedRunID)
+          const auditedGoal = reportableGoal(sessionID, auditedGoalID, auditedRunID)
           if (!auditedGoal) {
             return "Completion audit finished after the goal changed; completion was not recorded."
           }
@@ -3744,12 +3763,13 @@ function buildAgentToolHandlers({
           return `Blocker must be ${MAX_GOAL_BLOCKER_LENGTH} characters or fewer.`
         const blockedGoalID = goal.goalId
         const blockedRunID = goal.runId
+        if (!reportableGoal(sessionID, blockedGoalID, blockedRunID)) return stoppedGoalMessage(goal, "block")
         if (auditMessagesEnabled) {
           await announceAudit(
             sessionID,
             "Auditing goal blocker: checking the submitted blocker before pausing.",
           )
-          const goalAfterAnnouncement = activeGoal(sessionID, blockedGoalID, blockedRunID)
+          const goalAfterAnnouncement = reportableGoal(sessionID, blockedGoalID, blockedRunID)
           if (!goalAfterAnnouncement) {
             return "Blocker audit finished after the goal changed; blocked state was not recorded."
           }
@@ -5202,6 +5222,28 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       : null
   }
 
+  // The transcript to judge when a limit's final handoff turn has just ended with
+  // a substantiated completion or blocker; otherwise null, and the goal stays
+  // paused as it is.
+  const handoffReport = async (sessionID, goal, fetchedMessages) => {
+    if (!goal.handoffPending) return null
+    const messages = fetchedMessages ||
+      (await sessionApi.messages(sessionID, { limit: goal.options.maxRecentMessages }).catch(() => null))
+    if (!Array.isArray(messages) || !goal.handoffPending || goalStates.get(sessionID) !== goal) return null
+    const latestAssistant = findLatestAssistantMessage(messages)
+    // A repeated idle for the turn before the handoff: its answer is still to come.
+    if (
+      !latestAssistant ||
+      messageID(latestAssistant) === goal.continuationClaim?.sourceAssistantMessageID
+    ) return null
+    goal.handoffPending = false
+    const text = getText(latestAssistant.parts)
+    const reported =
+      (goalIsComplete(text) && extractCompletionEvidence(text)) ||
+      (goalIsBlocked(text) && extractBlockedReason(text))
+    return reported ? messages : null
+  }
+
   const retireCompletedCommandTurnOnIdle = async (sessionID, messageLimit) => {
     const runtime = currentRuntime()
     const activeCommandTurn = runtime.activeCommandTurns.get(sessionID)
@@ -5325,6 +5367,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           }
         }
         runtime.turnOpeners.set(sessionID, "command")
+        if (goalStates.get(sessionID)) goalStates.get(sessionID).handoffPending = false
         runtime.activeCommandTurns.set(sessionID, {
           ...commandTurn,
           messageID: currentMessageID,
@@ -5346,6 +5389,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       runtime.pendingCommandTurns.delete(sessionID)
       runtime.activeCommandTurns.delete(sessionID)
       runtime.turnOpeners.set(sessionID, "user")
+      const interruptedGoal = goalStates.get(sessionID)
       if (loadResult.kind !== "active") return
       const continuationID = activeContinues.get(sessionID)
       if (
@@ -5356,6 +5400,8 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         rememberOwnedPluginMessage(message, sessionID, "continuation", continuationID)
         return
       }
+      // The handoff turn was superseded; whatever comes next is not its answer.
+      if (interruptedGoal) interruptedGoal.handoffPending = false
       const text = getText(message.parts)
       const commandPrefix = `/${commandName}`
       if (text === commandPrefix || text.startsWith(`${commandPrefix} `)) return
@@ -5604,6 +5650,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         // on the next idle (use /goal resume for a fresh budget window).
         resumeGoalClock(goal)
         goal.heldByUser = false
+        goal.handoffPending = false
         goal.stopped = false
         goal.stopReason = ""
         goal.blockedReason = ""
@@ -5766,6 +5813,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           pushHistory(current, "backgrounded", "Backgrounded when focus switched to another goal.")
         }
         target.heldByUser = false
+        target.handoffPending = false
         target.stopped = false
         target.stopReason = ""
         target.blockedReason = ""
@@ -6278,10 +6326,20 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         commandMessageLimit,
       )
       if (!commandTurnState.ready) return
-      const commandMessages = commandTurnState.messages
+      let commandMessages = commandTurnState.messages
 
       const goal = goalStates.get(sessionID)
-      if (!goal || goal.stopped || activeContinues.has(sessionID)) return
+      if (!goal || activeContinues.has(sessionID)) return
+      let handoffStop = null
+      if (goal.stopped) {
+        const handoffMessages = await handoffReport(sessionID, goal, commandMessages)
+        if (!handoffMessages || !goal.stopped || activeContinues.has(sessionID)) return
+        // Let the terminal checks below read the report. The goal is stopped
+        // again on the way out unless they recorded an outcome.
+        handoffStop = { stopReason: goal.stopReason, lastStatus: goal.lastStatus }
+        goal.stopped = false
+        commandMessages = handoffMessages
+      }
       const goalID = goal.goalId
       const runID = goal.runId
       const compactionEpoch = goal.compactionEpoch
@@ -6632,6 +6690,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
                 expectedStopReason: limitReason,
               },
             )
+            claimedGoal.handoffPending = true
             currentRuntime().promptInFlightSessions.add(sessionID)
             let response
             try {
@@ -6648,6 +6707,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
               currentRuntime().promptInFlightSessions.delete(sessionID)
             }
             if (response?.error) {
+              claimedGoal.handoffPending = false
               claimedGoal.lastStatus = `${limitReason}; final handoff request failed: ${response.error.name || "unknown error"}.`
               pushHistory(claimedGoal, "error", claimedGoal.lastStatus)
             }
@@ -6908,6 +6968,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           }
         }
 
+        if (budgetWrapup) activeGoalBeforePrompt.handoffPending = true
         currentRuntime().promptInFlightSessions.add(sessionID)
         let response
         try {
@@ -6930,6 +6991,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
 
         let promptFailurePausedGoal = null
         if (response.error) {
+          if (budgetWrapup) activeGoalBeforePrompt.handoffPending = false
           const activeGoalAfterPrompt = currentGoal(sessionID, goalID, runID)
           const message = `Auto-continue failed: ${response.error.name || "unknown error"}`
           if (
@@ -6994,6 +7056,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           ) {
             activeGoalAfterError.continuationClaim = null
           }
+          activeGoalAfterError.handoffPending = false
           activeGoalAfterError.promptFailures += 1
           const message = `Auto-continue failed: ${error?.message || error}`
           activeGoalAfterError.lastStatus = message
@@ -7022,6 +7085,9 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         // the goal completed) and a new handler has since set a fresh token,
         // we must not clobber the new handler's guard.
         if (activeContinues.get(sessionID) === continueToken) activeContinues.delete(sessionID)
+        if (handoffStop && currentGoal(sessionID, goalID, runID) === goal && !goal.stopped) {
+          Object.assign(goal, handoffStop, { stopped: true })
+        }
         if (currentRuntime().continuationControllers.get(sessionID) === continueController) {
           currentRuntime().continuationControllers.delete(sessionID)
         }
@@ -7056,6 +7122,13 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
             "<goal_state>control-command</goal_state>",
             `A /${commandName} control command has already been handled by the goal plugin.`,
             "Report the plugin-generated result in the current user message accurately and concisely. Do not reinterpret it as another request, continue goal work, modify files, or mutate goal state during this turn.",
+            "</opencode_goal_plugin>",
+          ].join("\n")
+        : goal.handoffPending
+        ? [
+            `<opencode_goal_plugin id="${goal.goalId}">`,
+            "<goal_state>final-handoff</goal_state>",
+            "This session's goal has reached its limit. Follow the handoff instructions in the current user message and start no new work beyond them.",
             "</opencode_goal_plugin>",
           ].join("\n")
         : goal.stopped
