@@ -265,6 +265,21 @@ function messageHasToolCall(message) {
   return parts.some((part) => part && TOOL_PART_TYPES.has(part.type))
 }
 
+// Hosts write one assistant message per model step, and a turn normally ends on
+// a text-only step. Whether the turn used a tool is therefore a question about
+// every assistant message since the user message that started it, not only the
+// last one. Scanning stops at the window edge when that message is older.
+function turnHasToolCall(messages) {
+  for (const message of [...(messages || [])].reverse()) {
+    const role = messageRole(message)
+    if (role === "user") return false
+    if (role === "assistant" && !isCompactionAssistantMessage(message) && messageHasToolCall(message)) {
+      return true
+    }
+  }
+  return false
+}
+
 const GOAL_MODES = new Set(["normal", "ordered"])
 
 // Goal mode: normal vs ordered. The former public spelling remains accepted
@@ -6527,7 +6542,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         // is tiny (e.g. a thinking model that calls a tool with < 50 output
         // tokens), so it resets noProgressTurns the same way the noToolCall
         // gate already resets noToolCallTurns.
-        const latestHasToolCall = messageHasToolCall(latestAssistant)
+        const turnUsedTool = turnHasToolCall(messages)
         // A turn that produced only reasoning tokens (no prose, no tool calls)
         // is an extended-thinking pass, not a stall. latestOutputTokens counts
         // prose output only; reasoning tokens are tracked separately. Without
@@ -6547,7 +6562,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         // noProgress pauses on thinking models.
         const lowOutputLooksStalled =
           lowOutputTurn &&
-          !latestHasToolCall &&
+          !turnUsedTool &&
           !latestHasThinkingTokens &&
           (assistantRepeated || !latestText || !assistantChanged)
         // A child-wake pass re-examines an assistant turn the parent already
@@ -6621,7 +6636,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           activeGoalAfterMessages.turnCount > 0 &&
           !activationBoundary &&
           Boolean(latestAssistant) &&
-          !latestHasToolCall
+          !turnUsedTool
         if (noToolCallContinuation && !lowOutputLooksStalled && !childWakeEvent) {
           activeGoalAfterMessages.noToolCallTurns += 1
           if (
@@ -6653,7 +6668,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
             "warning",
             `Observed a continuation turn with no tool calls; grace count ${activeGoalAfterMessages.noToolCallTurns}/${activeGoalAfterMessages.options.noToolCallTurnsBeforePause}.`,
           )
-        } else if (latestHasToolCall || !latestAssistant) {
+        } else if (turnUsedTool || !latestAssistant) {
           activeGoalAfterMessages.noToolCallTurns = 0
         }
 
@@ -7172,6 +7187,7 @@ export const testInternals = {
   isPluginGeneratedMessage,
   legacyStateFilePaths,
   messageHasToolCall,
+  turnHasToolCall,
   normalizeCommandOptions,
   normalizeMode,
   normalizeOptions,
