@@ -14,7 +14,7 @@ import {
   rmSync,
   writeSync,
 } from "node:fs"
-import { homedir } from "node:os"
+import { homedir, hostname } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path"
 import { z } from "zod"
 import { createOpenCodeSessionApi } from "./opencode-session-api.js"
@@ -1606,13 +1606,19 @@ function normalizePersistenceOptions(options = {}, { env = process.env, cwd } = 
   }
 }
 
+const PERSISTENCE_PATH_UNSAFE = "ERR_GOAL_PERSISTENCE_PATH_UNSAFE"
+
+function unsafePersistencePathError(message) {
+  return Object.assign(new Error(message), { code: PERSISTENCE_PATH_UNSAFE })
+}
+
 async function assertSafeProjectPersistencePath({ stateFilePath, projectRoot, enforceProjectBoundary }) {
   if (!enforceProjectBoundary || typeof projectRoot !== "string" || !projectRoot.trim()) return
   const root = resolvePath(projectRoot)
   const target = resolvePath(stateFilePath)
   const rel = relative(root, target)
   if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    throw new Error("default goal persistence path escapes the project directory")
+    throw unsafePersistencePathError("default goal persistence path escapes the project directory")
   }
   let current = root
   for (const segment of dirname(rel).split(sep).filter(Boolean)) {
@@ -1620,7 +1626,7 @@ async function assertSafeProjectPersistencePath({ stateFilePath, projectRoot, en
     try {
       const info = await fs.lstat(current)
       if (info.isSymbolicLink()) {
-        throw new Error(`refusing goal persistence through symlinked directory: ${current}`)
+        throw unsafePersistencePathError(`refusing goal persistence through symlinked directory: ${current}`)
       }
     } catch (error) {
       if (error?.code === "ENOENT") break
@@ -3958,6 +3964,8 @@ function sessionOwnedElsewhereMessage(
   commandName = "goal",
   commandRegistered = true,
   reason = "owned_elsewhere",
+  cause = "",
+  owner = null,
 ) {
   const retryTarget = commandRegistered
     ? `\`/${commandName} status\``
@@ -3973,6 +3981,18 @@ function sessionOwnedElsewhereMessage(
       `then retry ${retryTarget}.`
     )
   }
+  if (reason === "storage") {
+    // The cause is an error code, never a path: this text can reach the model.
+    const problem = cause === PERSISTENCE_PATH_UNSAFE
+      ? "the project's `.opencode/goals` directory is reached through a symbolic link, which the plugin refuses"
+      : `goal storage could not be opened${cause ? ` (${cause})` : ""}`
+    return (
+      `Goal controls are unavailable because ${problem}. ` +
+      "Ordinary chat remains available; no goal was started, loaded or changed. " +
+      "OpenCode's log names the path. Make that directory a real, writable one, or set `stateFilePath` or `persistState: false` in the plugin options, " +
+      `then retry ${retryTarget}.`
+    )
+  }
   if (reason === "legacy_lock") {
     return (
       "Goal controls are unavailable because this session has an older or incomplete persistence lease. " +
@@ -3981,8 +4001,9 @@ function sessionOwnedElsewhereMessage(
       `then retry ${retryTarget}.`
     )
   }
+  const ownerProcess = owner?.pid ? ` (process ${owner.pid}${owner.hostname === hostname() ? "" : " on another computer or container"})` : ""
   return (
-    "Goal controls are unavailable in this OpenCode instance because another process owns this session's goal workflow. " +
+    `Goal controls are unavailable in this OpenCode instance because another process${ownerProcess} owns this session's goal workflow. ` +
     "No goal state was read or changed here. Ordinary chat remains available. " +
     `Close the owning process or open a fork with \`opencode --continue --fork\`, then retry ${retryTarget}.`
   )
@@ -4000,7 +4021,7 @@ function inactiveGoalToolResult(
   if (loadResult?.kind === "passive") {
     return goalToolFailure(
       loadResult.code,
-      sessionOwnedElsewhereMessage(commandName, commandRegistered, loadResult.reason),
+      sessionOwnedElsewhereMessage(commandName, commandRegistered, loadResult.reason, loadResult.cause, loadResult.owner),
     )
   }
   return null
@@ -4645,6 +4666,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
     kind: "passive",
     code: entry.code,
     reason: entry.reason,
+    cause: entry.cause,
     owner: entry.owner,
     retryAt: entry.retryAt,
   })
@@ -4655,11 +4677,12 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       preserveCommandSecurity: Boolean(previous),
       preserveExecutionContext: true,
     })
+    const contended = isPersistenceLeaseContendedError(error)
+    const storageFailure = !contended && !isPersistenceLeaseUnavailableError(error)
     const entry = {
-      code: isPersistenceLeaseUnavailableError(error)
-        ? PERSISTENCE_UNAVAILABLE
-        : SESSION_OWNED_ELSEWHERE,
-      reason: error.reason,
+      code: contended ? SESSION_OWNED_ELSEWHERE : PERSISTENCE_UNAVAILABLE,
+      reason: storageFailure ? "storage" : error.reason,
+      cause: storageFailure && /^[A-Z][A-Z0-9_]{1,63}$/.test(error?.code || "") ? error.code : "",
       owner: error.owner,
       firstObservedAt: previous?.firstObservedAt || Date.now(),
       retryAt: Date.now() + PASSIVE_SESSION_RETRY_MS,
@@ -4671,16 +4694,16 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         ? `pid ${entry.owner.pid} on ${entry.owner.hostname}`
         : "another process"
       const warning = entry.code === PERSISTENCE_UNAVAILABLE
-        ? sessionOwnedElsewhereMessage(commandName, registerCommand, entry.reason)
+        ? sessionOwnedElsewhereMessage(commandName, registerCommand, entry.reason, entry.cause)
         : entry.reason === "legacy_lock"
         ? "Goal controls are passive for this session because its persistence lease is from an older release or is incomplete. Ordinary chat remains available. Close every OpenCode process using this session and upgrade them; if the report persists, remove only the affected session shard's adjacent lease artifacts (`.lock` and `.lock.claims-v2`) or fork the session before retrying goal controls."
         : `Goal controls are passive for this session because ${owner} owns its persistence lease. Ordinary chat remains available; close the owner or fork the session before retrying goal controls.`
       // Host logging is advisory. A broken or backpressured logger must not
       // turn passive mode back into the session-wide hang it is meant to
       // prevent, and the contained rejection avoids an unhandled promise.
-      void logPluginWarning(
-        client,
-        warning,
+      void (storageFailure
+        ? logPluginError(client, warning, error)
+        : logPluginWarning(client, warning)
       ).catch(() => {})
     }
     return passiveLoadResult(entry)
@@ -4715,13 +4738,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         ...persistenceOptions,
         stateFilePath: paths.stateFilePath,
       })
-      let lease
-      try {
-        lease = await acquirePersistenceLease(paths.stateFilePath)
-      } catch (error) {
-        if (!isPersistenceLeaseContendedError(error) && !isPersistenceLeaseUnavailableError(error)) throw error
-        return enterPassiveSession(sessionID, error)
-      }
+      const lease = await acquirePersistenceLease(paths.stateFilePath)
       const releaseDisposedSession = async () => {
         runtime.sessionPersistence.delete(sessionID)
         await lease.release().catch(() => false)
@@ -4781,10 +4798,14 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       } catch (error) {
         runtime.sessionPersistence.delete(sessionID)
         await lease.release().catch(() => false)
-        if (isPersistenceLeaseUnavailableError(error)) return enterPassiveSession(sessionID, error)
         throw error
       }
-    })()
+    })().catch((error) => {
+      // Every chat, tool and event hook loads the session first. A read-only
+      // project or a full disk must disable goals, not the whole conversation.
+      if (runtime.disposed) return PLUGIN_DISPOSED
+      return enterPassiveSession(sessionID, error)
+    })
 
     runtime.sessionLoadPromises.set(sessionID, load)
     try {
@@ -5505,7 +5526,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         commandTurn.passive = true
         replaceCommandOutputText(
           output,
-          sessionOwnedElsewhereMessage(commandName, true, loadResult.reason),
+          sessionOwnedElsewhereMessage(commandName, true, loadResult.reason, loadResult.cause, loadResult.owner),
         )
         return
       }

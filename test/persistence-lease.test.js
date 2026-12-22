@@ -1505,3 +1505,48 @@ test("a claim unlink that stays locked on Windows still fails the release", asyn
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+test("a claim left by a dead process that had this same pid is reclaimed", async () => {
+  // A killed container restarts with the same hostname and the same pid.
+  const dir = await mkdtemp(join(tmpdir(), "goal-lease-own-pid-"))
+  const state = join(dir, "state.json")
+  const lock = `${state}.lock`
+  const owner = {
+    protocol: 2,
+    token: randomUUID(),
+    pid: process.pid,
+    hostname: hostname(),
+    createdAt: Date.now() - process.uptime() * 1000 - 60_000,
+  }
+  const claimPath = join(
+    persistenceLeaseInternals.claimDirectoryPathFor(lock),
+    persistenceLeaseInternals.claimNameFor(owner.token),
+  )
+  try {
+    await createV2LeaseDirectory(lock)
+    await writeFile(claimPath, JSON.stringify({ ...owner, createdAt: Date.now() }))
+    // Written since this process started, so it may be a live owner here.
+    await assert.rejects(acquirePersistenceLease(state), isPersistenceLeaseContendedError)
+
+    await writeFile(claimPath, JSON.stringify(owner))
+    const lease = await acquirePersistenceLease(state)
+    assert.deepEqual(await claimNames(lock), [persistenceLeaseInternals.claimNameFor(lease.owner.token)])
+    assert.equal(await lease.release(), true)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test("a claim this process issued is never judged stale, even after a clock step", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "goal-lease-own-token-"))
+  try {
+    const lease = await acquirePersistenceLease(join(dir, "state.json"))
+    const stepped = { ...lease.owner, createdAt: 1 }
+    assert.equal(persistenceLeaseInternals.claimPredatesThisProcess(stepped), false)
+    assert.equal(persistenceLeaseInternals.claimPredatesThisProcess({ ...stepped, token: randomUUID() }), true)
+    assert.equal(persistenceLeaseInternals.claimPredatesThisProcess({ ...stepped, token: randomUUID(), pid: process.pid + 1 }), false)
+    await lease.release()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})

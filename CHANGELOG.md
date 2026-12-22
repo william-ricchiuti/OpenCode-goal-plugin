@@ -13,6 +13,8 @@
 - Neutralize the plugin's prompt-control tags in the turn that `/goal`, `/goal add`, `edit`, `sequence`, `focus` or `resume` starts, as the system prompt and the verifier's prompt already did, and tell the assistant that the goal does not override system, developer, tool or repository instructions. The README and SECURITY.md said both already happened.
 - Accept `/goal Resume`, `/goal pause now` and `/goal status?` as the control words they are. Control words were case-sensitive and had to stand alone, so each of these replaced the current goal with one of that name. `/goal stop the memory leak` is still an objective.
 - Refuse goal flags on `/goal sequence` and `/goal edit` instead of storing them as objective text: `/goal sequence a; b --max-cost 2` set no cost cap and said nothing. List `--max-cost` among the supported flags in the flag error.
+- A project whose goal storage cannot be opened (read-only directory, full disk, symlinked `.opencode`, other I/O errors) no longer makes every chat and tool call in the project fail. Goals are unavailable there with `persistence_unavailable`, the error is logged once, and a retry works once the storage is repaired.
+- A session whose owner was killed is no longer locked for good when the restarted OpenCode gets the same process number on the same hostname, as happens in containers. The "another process owns this session" message now names the process.
 
 ## 0.11.4 — 2026-10-30
 

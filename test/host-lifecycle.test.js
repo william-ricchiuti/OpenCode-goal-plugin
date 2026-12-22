@@ -1512,7 +1512,7 @@ test("migration lease capability failures release the shard and retry explicitly
   }
 })
 
-test("unexpected lease IO errors still surface instead of being mislabeled as capability failures", async (t) => {
+test("a storage error disables goals for the session and leaves ordinary chat working", async (t) => {
   const directory = await fs.mkdtemp(join(tmpdir(), "goal-plugin-lease-io-"))
   const originalLink = fs.link.bind(fs)
   let hooks
@@ -1521,12 +1521,54 @@ test("unexpected lease IO errors still surface instead of being mislabeled as ca
       if (target.startsWith(directory)) throw Object.assign(new Error("IO failure"), { code: "EIO" })
       return originalLink(source, target)
     })
-    hooks = await GoalPlugin({ directory, client: hostClient() }, { stateFilePath: join(directory, "state.json") })
-    await assert.rejects(hooks["chat.params"]({ sessionID: "io-session", agent: "build" }), { code: "EIO" })
-    assert.equal(testInternals.currentGoal("io-session"), null)
+    const logs = []
+    const client = hostClient()
+    client.app = { log: async (entry) => { logs.push(entry.body) } }
+    const sessionID = "io-session"
+    hooks = await GoalPlugin({ directory, client }, { stateFilePath: join(directory, "state.json") })
+    await hooks["chat.params"]({ sessionID, agent: "build" })
+    await hooks["chat.message"]({ sessionID, agent: "build" }, { message: { id: "m1", role: "user" }, parts: [{ type: "text", text: "hello" }] })
+    const chat = { system: ["base"] }
+    await hooks["experimental.chat.system.transform"]({ sessionID }, chat)
+    assert.deepEqual(chat.system, ["base"])
+    await hooks["tool.execute.before"]({ sessionID, tool: "bash", callID: "c1" }, { args: { command: "ls" } })
+    assert.equal(logs.filter((entry) => entry.level === "error").length, 1)
+    assert.equal(logs.find((entry) => entry.level === "error").extra.error, "IO failure")
+
+    const refused = JSON.parse(await hooks.tool.goal_set.execute({ objective: "ship it" }, { sessionID, agent: "build" }))
+    assert.equal(refused.error, "persistence_unavailable")
+    assert.match(refused.message, /could not be opened \(EIO\)/)
+    assert.equal(testInternals.currentGoal(sessionID), null)
+
+    // Repairing the storage is enough: the next goal control loads it.
+    t.mock.restoreAll()
+    await new Promise((resolve) => setTimeout(resolve, 275))
+    const retried = JSON.parse(await hooks.tool.goal_set.execute({ objective: "ship it" }, { sessionID, agent: "build" }))
+    assert.equal(retried.ok, true)
   } finally {
     await hooks?.dispose()
     t.mock.restoreAll()
     await fs.rm(directory, { recursive: true, force: true })
+  }
+})
+
+test("a symlinked .opencode directory disables goals with a plain reason, not every chat", { skip: process.platform === "win32" }, async () => {
+  const directory = await fs.mkdtemp(join(tmpdir(), "goal-plugin-symlinked-"))
+  const elsewhere = await fs.mkdtemp(join(tmpdir(), "goal-plugin-elsewhere-"))
+  let hooks
+  try {
+    await fs.symlink(elsewhere, join(directory, ".opencode"), "dir")
+    hooks = await GoalPlugin({ directory, client: hostClient() }, {})
+    const sessionID = "symlinked"
+    await hooks["chat.params"]({ sessionID, agent: "build" })
+    const refused = JSON.parse(await hooks.tool.goal_status.execute({}, { sessionID, agent: "build" }))
+    assert.equal(refused.error, "persistence_unavailable")
+    assert.match(refused.message, /reached through a symbolic link/)
+    assert.equal(refused.message.includes(directory), false)
+    assert.deepEqual(await fs.readdir(elsewhere), [])
+  } finally {
+    await hooks?.dispose()
+    await fs.rm(directory, { recursive: true, force: true })
+    await fs.rm(elsewhere, { recursive: true, force: true })
   }
 })
