@@ -4,17 +4,17 @@
 [![CI](https://github.com/william-ricchiuti/OpenCode-goal-plugin/actions/workflows/ci.yml/badge.svg)](https://github.com/william-ricchiuti/OpenCode-goal-plugin/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A `/goal` command for [OpenCode](https://opencode.ai/): set an objective, walk away, and the plugin keeps the agent working until it proves the goal is done, reports a blocker, or hits a limit you set.
+A `/goal` command for [OpenCode](https://opencode.ai/): set an objective, walk away, and the plugin keeps the agent working until it says the goal is done and what it checked, reports a blocker, or hits a limit you set. A second, read-only agent can check the work before the goal is closed; that verifier is optional and off by default.
 
 > [!IMPORTANT]
-> **Maintenance only.** OpenCode ships its own `/goal` as of [v2.2.1](https://github.com/anomalyco/opencode/releases/tag/v2.2.1) (2026-10-29, [#59437](https://github.com/anomalyco/opencode/pull/59437)). On 2.2.1 and later, use the built-in command unless you need what it does not do: evidence-gated completion with an independent read-only verifier, multiple goals and ordered sequences, configurable turn, time, token and cost limits, agent tools, and Plan-mode holds. Bug and security fixes only; no new features. Running both side by side: see [Install](#running-alongside-the-built-in-goal).
+> **Maintenance only.** OpenCode ships its own `/goal` as of [v2.2.1](https://github.com/anomalyco/opencode/releases/tag/v2.2.1) (2026-10-29, [#59437](https://github.com/anomalyco/opencode/pull/59437)). On 2.2.1 and later, use the built-in command unless you need what it does not do: an optional verifier that opens the files itself in a separate read-only session, multiple goals and ordered sequences, configurable turn, time, token and cost limits, agent tools, and Plan-mode holds. Bug and security fixes only; no new features. The built-in has a model review the conversation every round. This plugin checks completion independently only when you turn on [`completionAudit`](#completion-auditor-optional), so turn it on if you switch from the built-in. Running both side by side: see [Install](#running-alongside-the-built-in-goal).
 
-**Why it existed.** From May to October 2026 OpenCode had no way to run an objective unattended. This plugin filled that gap for OpenCode 1 and 2, and was used for multi-hour autonomous runs in which no model could declare itself finished without evidence.
+**Why it existed.** From May to October 2026 OpenCode had no built-in way to run an objective unattended. This plugin filled that gap for OpenCode 1 and 2, and was used for multi-hour autonomous runs in which a bare "done" was never accepted: the agent had to state what it had checked.
 
 ## Engineering highlights
 
 - **Fail-closed persistence.** Atomic state writes, an append-only lifecycle ledger for recovery, and a per-session lease built on immutable claim files. A second process on the same session stays passive instead of writing a diverging copy; unknown or corrupt layouts are quarantined, never silently rewritten. [How it works](#how-it-works)
-- **Independent verifier.** A goal is archived only after a separate child session, default-deny with `read`, `glob` and `grep`, reviews a structured completion claim and answers `[audit:approved]`. Verifier failures reject by default; a verifier whose prompt or permissions were changed always rejects. [Completion auditor](#completion-auditor-optional)
+- **Optional independent verifier.** With `completionAudit: true`, a goal is archived only after a separate child session, default-deny with `read`, `glob` and `grep`, reviews the completion claim and answers `[audit:approved]`. Verifier failures reject by default, and on OpenCode 2 a verifier whose prompt or permissions were changed always rejects. It is off by default; without it the plugin only requires the agent to write down what it checked, and does not test whether that is true. [Completion auditor](#completion-auditor-optional)
 - **Mutation contract.** `npm run test:mutation` applies the 94 named regressions in [`scripts/mutation-contract.mjs`](scripts/mutation-contract.mjs) (fail-open audits, lost leases, resurrected goals, …) one at a time and fails the release unless a test catches every one.
 - **Cross-platform CI.** The unit suite runs on Node 18–24 on Linux; the filesystem-sensitive lifecycle and lease tests also run on macOS and Windows. `npm run release:check` adds coverage, consumer TypeScript compilation against the packed tarball, installed-package host and tool contracts, a deterministic behavior benchmark and `npm audit`. [`ci.yml`](.github/workflows/ci.yml)
 - **One core, two hosts.** OpenCode 1 and OpenCode 2 load the same entrypoint; `src/v2-bridge.js` adapts OpenCode 2's hook domains onto the V1 hook contract, so the state machine, persistence and tools are shared code, not a fork.
@@ -441,7 +441,21 @@ Every `[goal:complete]` claim must first pass the local evidence gate described 
 
 On **approval** the goal is archived as achieved. On **rejection** the goal is *not* archived — it is paused with stop reason `audit rejected` and the reason in its status, so you can address the gap and `/goal resume`. The built-in and custom auditors fail closed by default. The audit is off unless one of these options is set.
 
-Pass `auditorOptions` to tune the built-in auditor:
+Turn the built-in verifier on in `opencode.json`. On OpenCode 2:
+
+```json
+{
+  "plugins": [
+    { "package": "opencode-goal-plugin@0.11.4", "options": { "completionAudit": true } }
+  ]
+}
+```
+
+On OpenCode 1, use `"plugin": [["opencode-goal-plugin@0.11.4", { "completionAudit": true }]]` and keep the `command.goal` entry.
+
+**What the verifier can and cannot check.** It reads and searches the workspace itself. It cannot run commands, so a claim such as "the tests pass" is only as good as what the files show.
+
+Pass `auditorOptions` to tune the built-in auditor. Embedders can also pass it in code:
 
 ```js
 await GoalPlugin(

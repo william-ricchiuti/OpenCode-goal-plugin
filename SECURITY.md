@@ -38,7 +38,7 @@ The following inputs are untrusted:
 - persisted state and lifecycle-ledger content
 - repository files and instructions encountered by the agent
 
-The plugin bounds and escapes prompt-control-like goal text, validates public tool inputs, limits completion-claim size, coalesces duplicate idle events, and pauses recovered goals. These controls reduce accidental loops and prompt confusion; they do not turn model output into trusted data or prove that cited evidence is true. Enable the independent completion auditor for higher-assurance work and keep its default fail-closed failure policy.
+The plugin bounds and escapes prompt-control-like goal text, validates public tool inputs, limits completion-claim size, coalesces duplicate idle events, and pauses recovered goals. These controls reduce accidental loops and prompt confusion; they do not turn model output into trusted data or prove that cited evidence is true. By default the plugin only checks that evidence text is present; the independent verifier (`completionAudit`) is off unless you enable it. Enable the independent completion auditor for higher-assurance work and keep its default fail-closed failure policy.
 
 ## Data Stored and Exposed
 
