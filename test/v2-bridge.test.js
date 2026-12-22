@@ -593,7 +593,7 @@ test("V2 verifier ownership tolerates host-added deny rules but nothing that wid
     [...rest, first],
   ]) {
     actual = { ...owned, permissions }
-    assert.match((await client.prompt(input)).error.message, /ownership or permissions/)
+    assert.match((await client.prompt(input)).error.message, /cannot safely use agent.*permission rules were changed/)
   }
   assert.equal(calls.filter(call => call.name === "prompt").length, accepted)
 })
@@ -608,7 +608,10 @@ test("V2 verifier ownership is checked before each prompt, including permission 
   const input = { sessionID: "child", agent: "goal-verify", parts: [{ type: "text", text: "audit" }] }
   for (const foreign of [undefined, { ...owned, system: "foreign prompt" }, { ...owned, permissions: [...owned.permissions, { action: "shell", resource: "*", effect: "allow" }] }]) {
     actual = foreign
-    assert.match((await client.prompt(input)).error.message, /ownership or permissions/)
+    assert.match(
+      (await client.prompt(input)).error.message,
+      foreign?.system === owned.system ? /permission rules were changed/ : /choose an unused verifierAgentName/,
+    )
     assert.equal(calls.length, 0)
   }
   actual = owned
@@ -631,7 +634,7 @@ test("failurePolicy approve never approves a V2 verifier that fails ownership ch
     const client = createV2Client(ctx, createHostState(), { completionAudit: true })
     const verdict = await testInternals.createChildSessionAuditor(client, { agent: "goal-verify", sdkShape: "flat", failurePolicy: "approve" })(context)
     assert.equal(verdict.approved, false)
-    assert.match(verdict.reason, /ownership or permissions were not confirmed/)
+    assert.match(verdict.reason, /cannot safely use agent/)
     assert.equal(calls.filter(call => call.name === "prompt").length, 0)
   }
 

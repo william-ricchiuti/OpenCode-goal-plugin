@@ -15,6 +15,8 @@
 - Refuse goal flags on `/goal sequence` and `/goal edit` instead of storing them as objective text: `/goal sequence a; b --max-cost 2` set no cost cap and said nothing. List `--max-cost` among the supported flags in the flag error.
 - A project whose goal storage cannot be opened (read-only directory, full disk, symlinked `.opencode`, other I/O errors) no longer makes every chat and tool call in the project fail. Goals are unavailable there with `persistence_unavailable`, the error is logged once, and a retry works once the storage is repaired.
 - A session whose owner was killed is no longer locked for good when the restarted OpenCode gets the same process number on the same hostname, as happens in containers. The "another process owns this session" message now names the process.
+- When the independent verifier cannot run on OpenCode 2 because of a global `allow` or `ask` permission rule, the message now says so. It used to blame the agent name.
+- The verification script (`npx opencode-goal-plugin`) also finds an outdated cached copy in the OpenCode 2 cache layout.
 
 ## 0.11.4 — 2026-10-30
 

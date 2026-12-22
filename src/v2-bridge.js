@@ -446,9 +446,17 @@ async function assertVerifierOwnership(ctx, name) {
   const actual = unwrap(await ctx.agent.get({ agentID: name }))
   const config = applyNativeGoalConfig({}, { verifierAgentName: name, goalAgentName: name === "goal" ? "goal-work" : "goal" })
   const expected = translateV1Agent(name, config.agent[name])
-  if (!actual || actual.system !== expected.system ||
-      !permissionsOnlyNarrow(actual.permissions, expected.permissions)) {
-    const error = new Error(`completionAudit cannot safely use agent ${JSON.stringify(name)}; verifier ownership or permissions were not confirmed`)
+  const ours = Boolean(actual) && actual.system === expected.system
+  if (!ours || !permissionsOnlyNarrow(actual.permissions, expected.permissions)) {
+    // Two different problems with two different repairs. OpenCode 2 appends the
+    // user's own `permission` rules to every agent, and any "allow" or "ask"
+    // among them could widen what the verifier may do.
+    const error = new Error(
+      `completionAudit cannot safely use agent ${JSON.stringify(name)}; ` +
+        (ours
+          ? "its permission rules were changed, usually by an allow or ask rule in the global `permission` config, which OpenCode adds to every agent; move such rules onto the agents that need them"
+          : "another agent has that name or changed it; choose an unused verifierAgentName"),
+    )
     error.code = VERIFIER_INTEGRITY_ERROR_CODE
     throw error
   }
@@ -1126,18 +1134,19 @@ export function createV2Setup(goalPluginFactory) {
         // verifier name makes `requireVerifierOwnership` throw, which leaves
         // `verifierRegistrationReady` false and fails audits closed.
         const config = { agent: {} }
+        let ownershipError
         try {
           try {
             await assertVerifierOwnership(ctx, verifierAgentName)
-          } catch {
+          } catch (error) {
+            ownershipError = error
             config.agent[verifierAgentName] = {}
           }
           await hooks.config(config)
         } catch (error) {
           logError(
-            `completionAudit cannot safely use agent ${JSON.stringify(verifierAgentName)}; ` +
-              `choose an unused verifierAgentName. Completion audits are disabled for this session.`,
-            error?.message || error,
+            "Independent completion verification is unavailable, so goals cannot complete until this is fixed and OpenCode restarted.",
+            ownershipError?.message || error?.message || error,
           )
         }
       }, 2000)

@@ -461,6 +461,8 @@ On OpenCode 1, use `"plugin": [["opencode-goal-plugin@0.11.4", { "completionAudi
 
 **What the verifier can and cannot check.** It reads and searches the workspace itself. It cannot run commands, so a claim such as "the tests pass" is only as good as what the files show.
 
+On OpenCode 2 the verifier refuses to run, and the goal stays open, if your global `permission` config contains an `allow` or `ask` rule. OpenCode adds those rules to every agent, the verifier included, so the plugin can no longer be sure that it only reads. Put such rules on the agents that need them instead, or leave `completionAudit` off.
+
 Pass `auditorOptions` to tune the built-in auditor. Embedders can also pass it in code:
 
 ```js
