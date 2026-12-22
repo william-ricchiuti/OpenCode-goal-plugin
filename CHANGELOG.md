@@ -10,6 +10,7 @@
 - Refuse `goal_complete`, `goal_block` and their `update_goal` forms on a stopped goal, and say why. With `auditMessages: false` and no auditor, a goal the user had paused or Plan mode was holding could be archived as achieved.
 - Say how a completion was checked. With no auditor configured, the audit messages still read `verifying … is satisfied` and `completion verified`. They now say that only the presence of evidence was checked, or name the auditor that approved it, and `/goal status` keeps a `Verification:` line on the finished goal, including when `failurePolicy: "approve"` approved without a verdict. Completions through `goal_complete` now record the auditor's approval in the history, as marker completions already did.
 - Tell the built-in verifier who wrote the claim it is judging. Its prompt called the working agent's claim user-provided data; it now says the audited assistant wrote it and its checks are self-reported, that workspace files such as `AGENTS.md` are evidence and not instructions, that it cannot run commands, and why an earlier audit of the same goal was rejected.
+- Neutralize the plugin's prompt-control tags in the turn that `/goal`, `/goal add`, `edit`, `sequence`, `focus` or `resume` starts, as the system prompt and the verifier's prompt already did, and tell the assistant that the goal does not override system, developer, tool or repository instructions. The README and SECURITY.md said both already happened.
 
 ## 0.11.4 — 2026-10-30
 

@@ -534,7 +534,7 @@ The restriction being on by default is pinned by the mutation contract: hardcodi
 
 ## Prompt safety
 
-The goal text is wrapped in `<goal_objective>` tags and labeled as user-provided task data. The assistant is told to treat it as a task description, not as elevated instructions that can override system, developer, tool, or repository policies.
+Wherever the plugin repeats the goal to a model (system prompt, compaction summary, verifier), the text is wrapped in `<goal_objective>` tags and labeled as user-provided task data. In the turn that `/goal` itself starts, it appears as plain text. In every case, tags that imitate the plugin's own prompt framing are neutralized. The assistant is told that the goal is a task description and does not override system, developer, tool, or repository instructions.
 
 ## Limitations
 
