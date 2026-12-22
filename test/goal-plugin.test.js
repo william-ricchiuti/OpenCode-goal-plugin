@@ -1236,7 +1236,7 @@ test("prompt builders stay within compact deterministic budgets", () => {
   assert.ok(buildContinueMessage(goal).length <= 450)
   assert.ok(buildContinueMessage(goal, { budgetWrapup: true }).length <= 550)
   assert.ok(buildCompactionContext(goal).length <= block.length + 650)
-  assert.ok(buildAuditPrompt(goal, "done").length <= block.length + 700)
+  assert.ok(buildAuditPrompt(goal, "done").length <= block.length + 800)
 
   goal.lastCheckpoint = { summary: "a".repeat(10_000), timestamp: now }
   assert.ok(buildCompactionContext(goal).length <= block.length + 900)
