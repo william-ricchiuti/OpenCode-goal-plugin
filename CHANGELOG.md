@@ -17,6 +17,7 @@
 - A session whose owner was killed is no longer locked for good when the restarted OpenCode gets the same process number on the same hostname, as happens in containers. The "another process owns this session" message now names the process.
 - When the independent verifier cannot run on OpenCode 2 because of a global `allow` or `ask` permission rule, the message now says so. It used to blame the agent name.
 - The verification script (`npx opencode-goal-plugin`) also finds an outdated cached copy in the OpenCode 2 cache layout.
+- Docs: credit the contributors by name; give the OpenCode 2 install command and options form; say that the token budget pauses a goal at 80%, that limits are checked between turns, and that subagent and verifier spending is not counted; add a short guide for moving to the built-in `/goal`; separate the upgrade advice for OpenCode 1 and 2; correct several smaller statements.
 
 ## 0.11.4 — 2026-10-30
 

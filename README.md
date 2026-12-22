@@ -13,12 +13,12 @@ A `/goal` command for [OpenCode](https://opencode.ai/): set an objective, walk a
 
 ## Engineering highlights
 
-- **Fail-closed persistence.** Atomic state writes, an append-only lifecycle ledger for recovery, and a per-session lease built on immutable claim files. A second process on the same session stays passive instead of writing a diverging copy; unknown or corrupt layouts are quarantined, never silently rewritten. [How it works](#how-it-works)
+- **Fail-closed persistence.** Atomic state writes, an append-only lifecycle ledger for recovery, and a per-session lease built on immutable claim files. A second process on the same session stays passive instead of writing a diverging copy; a corrupt state file is set aside and rebuilt from the ledger, and a lock the plugin does not recognize is refused, not overwritten. [How it works](#how-it-works)
 - **Optional independent verifier.** With `completionAudit: true`, a goal is archived only after a separate child session, default-deny with `read`, `glob` and `grep`, reviews the completion claim and answers `[audit:approved]`. Verifier failures reject by default, and on OpenCode 2 a verifier whose prompt or permissions were changed always rejects. It is off by default; without it the plugin only requires the agent to write down what it checked, and does not test whether that is true. [Completion auditor](#completion-auditor-optional)
 - **Mutation contract.** `npm run test:mutation` applies the 94 named regressions in [`scripts/mutation-contract.mjs`](scripts/mutation-contract.mjs) (fail-open audits, lost leases, resurrected goals, …) one at a time and fails the release unless a test catches every one.
 - **Cross-platform CI.** The unit suite runs on Node 18–24 on Linux; the filesystem-sensitive lifecycle and lease tests also run on macOS and Windows. `npm run release:check` adds coverage, consumer TypeScript compilation against the packed tarball, installed-package host and tool contracts, a deterministic behavior benchmark and `npm audit`. [`ci.yml`](.github/workflows/ci.yml)
-- **One core, two hosts.** OpenCode 1 and OpenCode 2 load the same entrypoint; `src/v2-bridge.js` adapts OpenCode 2's hook domains onto the V1 hook contract, so the state machine, persistence and tools are shared code, not a fork.
-- **Real-host acceptance without paid models.** `npm run smoke:v2-host` drives a real `opencode serve` with a localhost deterministic model provider; the same approach was used for multi-hour goal soaks with injected write failures and mid-goal reloads.
+- **One core, two hosts.** OpenCode 1 and OpenCode 2 load the same entrypoint; `src/v2-bridge.js` adapts OpenCode 2's hook domains onto the V1 hook contract, so the state machine, persistence and tools are shared code, not a fork. Most of that adapter was contributed by [Michel Weinachter](#contributors).
+- **Real-host acceptance without paid models.** `npm run smoke:v2-host` drives a real `opencode serve` with a localhost deterministic model provider; the same approach was used for a goal soak of about 2.5 hours with injected write failures and mid-goal reloads ([#81](https://github.com/william-ricchiuti/OpenCode-goal-plugin/issues/81)). The model in these runs is scripted, so they test the plugin, not how well a real model works towards a goal.
 
 **Try it:** [`demo/`](demo/) is a failing test suite and one `/goal` that fixes it.
 
@@ -93,14 +93,27 @@ A V1 config keeps working on OpenCode 2 (the `plugin` key is normalized to `plug
 Or let the CLI add the plugin entry for you:
 
 ```sh
-opencode plugin opencode-goal-plugin@0.11.4 --global
+opencode plugin add opencode-goal-plugin@0.11.4        # OpenCode 2
+opencode plugin opencode-goal-plugin@0.11.4 --global   # OpenCode 1; add the `goal` command entry yourself
 ```
 
-Restart OpenCode after editing the config. The options form `["opencode-goal-plugin@0.11.4", { ... }]` (see [Plugin-level defaults](#plugin-level-defaults)) pins the same way.
+Restart OpenCode after editing the config. To pass options, use the form for your OpenCode version under [Plugin-level defaults](#plugin-level-defaults); both pin the version the same way.
 
 ### Running alongside the built-in `/goal`
 
 OpenCode 2.2.1 and later ship a built-in `/goal`. With default options this plugin takes over `/goal` and the built-in command does not run. To keep both, set the plugin's [`commandName`](#plugin-level-defaults) (for example `"objective"`) and use one of them per session; each keeps its own state. The tested combinations are in [docs/compatibility.md](docs/compatibility.md#built-in-goal-on-opencode-221-and-later).
+
+### Moving to the built-in `/goal`
+
+Finish or clear your goals first: the built-in cannot read this plugin's saved state. Then remove the plugin entry from `opencode.json` and restart OpenCode. The two commands look alike but behave differently. This is what OpenCode 2.2.2's source shows:
+
+| | This plugin | Built-in `/goal` |
+|---|---|---|
+| Control words | `status`, `history`, `pause`, `resume`, `clear`, `stop`, `edit`, `add`, `list`, `focus`, `sequence` | `pause`, `resume`, `clear` only |
+| Anything else, such as `/goal status` or `/goal edit x` | Handled as listed, or asks what you meant | Becomes a **new goal** with those words as its objective and replaces the current one |
+| Limits | Turns, time, tokens and cost, set per goal or in config | Fixed: 50 rounds, 3 rounds without progress, 30 minutes waiting on background work |
+| Flags such as `--max-turns` | Read as limits | Read as part of the objective |
+| Checking that it is done | The agent states what it checked; a separate verifier is optional | A model reviews the conversation every round |
 
 ### Upgrading
 
@@ -108,9 +121,9 @@ For **0.11.4**, use the config for your OpenCode version above and restart OpenC
 
 OpenCode 2 support, and fixes for Plan activation, stale completion approvals after objective edits, invalid completion evidence, and persistence on filesystems with capped timestamps or unsupported hard links, arrived in 0.11.0; later 0.11.x releases are fixes only. See the [changelog](CHANGELOG.md) for each release.
 
-**Pin the version.** OpenCode resolves an unpinned `"opencode-goal-plugin"` entry to `@latest` exactly once, installs it under its package cache (`~/.cache/opencode/packages/opencode-goal-plugin@latest/` by default; `opencode debug paths` prints the cache root), and never re-resolves `latest` while that directory exists. An unpinned entry therefore stays on whichever version was first installed, indefinitely, and new releases on npm are never picked up — a bug fixed months ago can still be running locally.
+**Pin the version.** OpenCode 1 resolves an unpinned `"opencode-goal-plugin"` entry to `@latest` exactly once, installs it under its package cache (`~/.cache/opencode/packages/opencode-goal-plugin@latest/` by default; `opencode debug paths` prints the cache root), and never re-resolves `latest` while that directory exists. An unpinned entry therefore stays on whichever version was first installed, indefinitely, and new releases on npm are never picked up — a bug fixed months ago can still be running locally. OpenCode 2 also stays on the first version it installed (under `~/.cache/opencode/npm/opencode-goal-plugin@latest/`) until you run `opencode plugin update`.
 
-To upgrade, bump the pin (for example to `opencode-goal-plugin@0.11.4`) and restart OpenCode; every pinned version gets its own cache directory. If you kept an unpinned entry, delete the `opencode-goal-plugin*` directories under the cache `packages/` folder and restart. `npx opencode-goal-plugin` runs the bundled verification script, which warns when the cached copy lags the package.
+To upgrade, bump the pin (for example to `opencode-goal-plugin@0.11.4`) and restart OpenCode; every pinned version gets its own cache directory. If you kept an unpinned entry, run `opencode plugin update` on OpenCode 2, or delete the `opencode-goal-plugin*` directories under the cache `packages/` folder on OpenCode 1, then restart. `npx opencode-goal-plugin` runs the bundled verification script, which warns when the cached copy lags the package.
 
 ## Usage
 
@@ -286,9 +299,11 @@ Markers must appear on their own final line. The bracketed form is canonical, bu
 
 **Effective turn count.** Each LLM turn on a real task typically takes 30–90 seconds. The default 10 auto-continues is normally the binding brake before the 15-minute window; raise `--max-turns` and/or `--max-minutes` deliberately for longer work.
 
-**Token budget.** The plugin tracks the session's peak context window size: the host-reported `total` for each assistant message, or `input + output + reasoning` plus cache reads and writes when no total is reported, keeping the largest value seen during the goal. This matches the token count that OpenCode displays, so the numbers should be consistent. When the context window reaches the `--max-tokens` limit, the plugin sends a wrap-up prompt and stops. In high-context sessions (large codebases, long conversation history), the context can grow quickly — treat the budget as a safety brake.
+**Token budget.** The plugin tracks the session's peak context window size: the host-reported `total` for each assistant message, or `input + output + reasoning` plus cache reads and writes when no total is reported, keeping the largest value seen during the goal. This matches the token count that OpenCode displays, so the numbers should be consistent. When the context window reaches `budgetWrapupRatio` (80% by default) of the `--max-tokens` limit, the plugin sends a wrap-up prompt and pauses the goal, so with the defaults a goal stops at 160,000 tokens, not 200,000. In high-context sessions (large codebases, long conversation history), the context can grow quickly — treat the budget as a safety brake.
 
-**Cost budget.** `maxCostUsd` (or `--max-cost 5` per goal) pauses the goal once the cumulative cost OpenCode reports for the session's assistant messages reaches the cap, with the same wrap-up prompt as the other limits; `/goal status` shows `Cost budget: $spent/$cap` and the continuation prompt carries `cost_remaining_usd`. Enforcement depends on the provider reporting cost — an unknown cost never trips the cap — and one response may overshoot it. `/goal resume` opens a fresh budget window.
+**Cost budget.** `maxCostUsd` (or `--max-cost 5` per goal) pauses the goal once the cumulative cost OpenCode reports for the session's assistant messages reaches the cap, with the same wrap-up prompt as the other limits; `/goal status` shows `Cost budget: $spent/$cap` and the continuation prompt carries `cost_remaining_usd`. Enforcement depends on the provider reporting cost: an unknown cost never trips the cap. `/goal resume` opens a fresh budget window.
+
+**Limits are checked between turns.** The plugin acts when the session goes idle, so it cannot interrupt a turn that is already running. One long turn can go past the time or cost limit by any amount. What subagents and the completion verifier spend in their own sessions is not counted. For a hard spending limit, set one with your model provider as well.
 
 **No-progress heuristic.** A low-output turn does not pause immediately anymore. The plugin pauses only after `noProgressTurnsBeforePause` consecutive *stalled* low-output turns — repeated turns with very little output and no meaningful change in the latest assistant checkpoint.
 
@@ -355,7 +370,17 @@ Examples:
 
 ### Plugin-level defaults
 
-Pass options when registering the plugin to change the defaults for all goals. To combine with the `goal` command, merge this plugin entry into the config shown above, and pin the version as shown in [Install](#install). Leave `stateFilePath` unset unless you need a custom location: setting it, even to the default `.opencode/goals/state.json`, turns off legacy-path migration and the project-boundary check.
+Pass options when registering the plugin to change the defaults for all goals. OpenCode 1 takes a `[package, options]` pair under `plugin`, shown below. OpenCode 2 takes an object under `plugins` and skips a pair:
+
+```json
+{
+  "plugins": [
+    { "package": "opencode-goal-plugin@0.11.4", "options": { "maxTurns": 10 } }
+  ]
+}
+```
+
+The other examples in this README use the OpenCode 1 form; on OpenCode 2 put the same options in `options`. To combine with the `goal` command, merge this plugin entry into the config shown above, and pin the version as shown in [Install](#install). Leave `stateFilePath` unset unless you need a custom location: setting it, even to the default `.opencode/goals/state.json`, turns off legacy-path migration and the project-boundary check.
 
 ```json
 {
@@ -571,7 +596,7 @@ If a goal does not continue:
    After a crash the plugin clears a dead owner's claim by itself when the claim names this computer and that process is gone. It cannot tell in two cases: the computer's or container's hostname has changed since the crash, or the old process number now belongs to an unrelated program. The message names the owning process. If you are sure no OpenCode process still has the session open, remove that shard's `.lock` and `.lock.claims-v2`.
 4. Check OpenCode's structured logs for persistence, SDK-shape, prompt, or auditor errors.
 5. Confirm the configured project directory and state-path precedence described under [Safety limits](#safety-limits). A daemon started elsewhere can otherwise make a manually configured relative path surprising.
-6. Run `npm run verify`, `npm run smoke`, and `npm run smoke:packed-host` against the installed source when diagnosing registration or packaging problems. Maintainers can run `npm run release:check` for the complete artifact and quality gate. `npm run benchmark:behavior` exercises completion, false-completion, loop, interruption, compaction, and restart behavior without a provider call.
+6. Run `npx opencode-goal-plugin` to check the installed package and look for an outdated cached copy. In a checkout of this repository, `npm run smoke` and `npm run smoke:packed-host` test registration and packaging, and maintainers can run `npm run release:check` for the complete artifact and quality gate. `npm run benchmark:behavior` exercises completion, false-completion, loop, interruption, compaction, and restart behavior without a provider call.
 
 Do not paste `state.json`, its ledger, or verbose logs into a public issue without reviewing them first: they can contain goal text, assistant checkpoints, blockers, local paths, and command evidence. Prefer the bounded status/history output and redact project-specific content. There is intentionally no broad "dump diagnostics" tool: exposing process-wide session state or persistence paths to the model would add more privacy risk than troubleshooting value.
 
@@ -621,6 +646,15 @@ npm run check           # syntax check + tests
 npm run pack:check      # verify package contents before publishing
 npm run release:check   # run the complete release gate
 ```
+
+## Contributors
+
+Written and maintained by [William Ricchiuti](https://github.com/william-ricchiuti), with these contributions from other people:
+
+- **Michel Weinachter** ([@datamoc](https://github.com/datamoc)): OpenCode 2 support, including most of `src/v2-bridge.js` ([#76](https://github.com/william-ricchiuti/OpenCode-goal-plugin/pull/76)).
+- **Can H. Tartanoglu** ([@caniko](https://github.com/caniko)): separate saved state per session, so sessions in one project can run goals at the same time ([#39](https://github.com/william-ricchiuti/OpenCode-goal-plugin/pull/39)).
+- **HarryZhou** ([@harryzhou2000](https://github.com/harryzhou2000)): the `noInterruptOnUserMessage` and `noContinueWhileChildrenActive` options ([#53](https://github.com/william-ricchiuti/OpenCode-goal-plugin/pull/53)) and continuing after compaction ([#58](https://github.com/william-ricchiuti/OpenCode-goal-plugin/pull/58)).
+- **[@fank](https://github.com/fank)**: placing the goal in the primary system prompt block ([#2](https://github.com/william-ricchiuti/OpenCode-goal-plugin/pull/2)).
 
 ## License
 

@@ -46,6 +46,9 @@ isolated project, HOME, and XDG directories while loading the exact 0.6.2
 source by `file://` URL. Persisted state, ledger entries, and file contents
 were checked independently of the model's prose.
 
+The `ses_…` names below identify sessions on the test machine. They are kept as
+labels for the maintainer's own records and cannot be opened.
+
 | Scenario | Result | Evidence |
 |---|---|---|
 | Normal completion | ✅ Pass | `ses_0b021d93affeCsNvWkmJWwZzF2`: fixed an intentionally failing project, reran 2/2 tests, and completed with structured evidence. |

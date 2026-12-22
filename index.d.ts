@@ -71,7 +71,11 @@ export interface CompletionAuditContext {
   goal: Readonly<GoalAuditSnapshot>
   /** The OpenCode session ID the goal belongs to. */
   sessionID: string
-  /** The assistant's latest response text, containing the `[goal:evidence]`/`[goal:complete]` claim. */
+  /**
+   * The completion claim: the assistant's latest response with its
+   * `[goal:evidence]`/`[goal:complete]` markers, or the summary and evidence
+   * passed to the `goal_complete` tool.
+   */
   latestText: string
 }
 
@@ -79,8 +83,8 @@ export interface CompletionAuditContext {
 export interface CompletionAuditorOptions {
   /**
    * How long, in milliseconds, the built-in auditor waits for a verdict from
-   * its child OpenCode session. A timeout rejects the audit and pauses the
-   * goal. Operational failures follow {@link failurePolicy}.
+   * its child OpenCode session. A timeout counts as an operational failure and
+   * follows {@link failurePolicy}.
    * @default 120000
    */
   timeoutMs?: number
@@ -208,7 +212,8 @@ export interface GoalPluginOptions {
   /**
    * Fraction (between 0 and 1, exclusive) of the context token budget at
    * which the plugin sends a one-time "wrap up" prompt nudging the model to
-   * finish before the hard limit is hit. Turn and duration limits use the
+   * finish, and pauses the goal. With the default 200,000-token budget that is
+   * 160,000 tokens. Turn and duration limits use the
    * `warn*Remaining` warnings instead.
    * @default 0.8
    */

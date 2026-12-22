@@ -213,10 +213,12 @@ progress), `session.agent.selected`/`session.model.selected` →
    and statuses from the event stream (or `session.list`/`session.active` when
    the host exposes them). Unknown state fails open, as documented for hosts
    that cannot report children.
-8. **Local checkouts.** A configured plugin *directory* containing a
-   `package.json` is resolved by name and version and installed into OpenCode's
-   npm cache from the registry, so a local checkout is only loaded through a
-   `.opencode/plugins/<file>.js` entry (or after publishing).
+8. **Local checkouts.** On 2.0.16 a configured plugin *directory* containing a
+   `package.json` was resolved by name and version and installed from the
+   registry, so a checkout had to be loaded through a
+   `.opencode/plugins/<file>.js` entry. The source of 2.2.2 loads a configured
+   directory in place instead; that has not been tested with this plugin, and
+   the `.opencode/plugins/` route works on both. A path to a single file is refused.
 
 Same-process reloads explicitly retire the old instance before the replacement acquires persistence. Quiet live owners remain authoritative; another process must exit or release its claim before takeover.
 
