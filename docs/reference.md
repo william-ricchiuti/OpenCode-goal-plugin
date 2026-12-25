@@ -22,7 +22,7 @@ Details behind the [README](../README.md). This page describes version 0.11.5. C
 
 ## Commands
 
-Control words work in any case and with a filler word after them, so `/goal Resume` and `/goal pause now` do what they say. Anything longer is an objective: `/goal stop the memory leak` starts a goal.
+Control words work in any case and, except for `help`, with a filler word after them, so `/goal Resume` and `/goal pause now` do what they say. Anything longer is an objective: `/goal stop the memory leak` starts a goal.
 
 - **`/goal <objective>`** replaces the focused goal. An objective can be up to 4,000 characters. Its quotes and line breaks are kept; only one pair of quotes around the whole objective is removed.
 - **`/goal status`** (or plain `/goal`) shows a `State:` line: `active`, `blocked` (the agent named a concrete blocker) or `paused` (any other stop). A `Completion audit:` line says whether only the evidence text is checked or a verifier is on. For a finished goal it shows the accepted evidence and a `Verification:` line, for 7 days by default.
@@ -104,7 +104,7 @@ OpenCode 1 takes a pair. Keep the `command.goal` entry from the [README](../READ
 | `noProgressTokenThreshold` | `50` | Output tokens below which a turn counts as low output |
 | `noProgressTurnsBeforePause` | `2` | Stalled low-output turns in a row before pausing |
 | `noToolCallTurnsBeforePause` | `2` | Turns without tool use in a row before pausing. Set `0` for work that needs no tools, such as writing |
-| `maxPromptFailures` | `3` | Failed prompts in a row before pausing. Also the number of badly formed reports (done without evidence, blocked without a reason) |
+| `maxPromptFailures` | `3` | Failed prompts in a row before pausing ([retries](#limits-in-detail)). Also the number of badly formed reports (done without evidence, blocked without a reason) |
 | `warnTurnsRemaining` | `3` | When this many continuations are left, the prompt says that limits are near |
 | `warnDurationMsRemaining` | `60000` | The same for time |
 | `warnTokensRemaining` | `25000` | The same for context tokens |
@@ -174,7 +174,7 @@ Types are in [`index.d.ts`](../index.d.ts).
 ## How the loop works
 
 1. `/goal <objective>` saves the goal and replaces the command text with a work instruction containing the objective. The plugin also adds the goal to the system prompt.
-2. When the session goes idle, the plugin sends a prompt with the limits left and the rules for reporting. It uses the agent, model and variant that started the goal. After the wait between continuations it checks again that nothing has changed: no message from you, no newer turn, no switch to Plan, no rejected permission, no abort and no provider error.
+2. When the session goes idle, the plugin sends a prompt with the limits left and the rules for reporting. It uses the agent, model and variant that started the goal. After the wait between continuations it checks again that nothing has changed: no message from you, no newer turn, no switch to Plan, no rejected permission, no dismissed question, no abort and no provider error.
 3. It stops when the agent makes a valid report, a limit is reached, or the agent seems stuck.
 4. When OpenCode compacts the conversation, the plugin adds a summary built from the saved goal (objective, status, limits used, checkpoints, events). It also turns off OpenCode's own continuation after compaction, so the two do not collide.
 5. If you send a message, the goal pauses and the plugin asks OpenCode to abort a continuation that has already started.
@@ -194,6 +194,10 @@ Wherever the plugin repeats the goal to a model (system prompt, compaction summa
 **No progress.** Counts continuation turns with fewer than 50 output tokens and no new text. A turn that used a tool or reported reasoning tokens does not count.
 
 **Compaction.** If OpenCode compacts the conversation twice with no productive turn in between, the goal pauses with `stalled compaction`.
+
+**Context overflow.** If a turn is too long for the model, OpenCode normally compacts the conversation and tries again, and the goal keeps running. If the session goes idle without a compaction, the goal pauses with `provider error`.
+
+**Failed prompts.** If OpenCode refuses a continuation, or the conversation cannot be read after a command, the plugin tries again by itself. The wait doubles each time: with the default `minDelayMs`, 3 seconds after the first failure and 6 after the second. At the third failure (`maxPromptFailures`) the goal pauses with `auto-continue failures`. A prompt that gets through takes one failure off the count and does not reset it. Stopping, clearing or replacing the goal cancels a waiting retry.
 
 **At a limit.** For turns, time, tokens and cost, the plugin sends one last prompt asking what is done, what remains and the next step, and then pauses. A valid report in that turn still counts. Only you can continue after a limit, with `/goal resume`.
 
@@ -217,7 +221,7 @@ The deploy step needs a production API token I don't have.
 
 ## Completion verifier
 
-With `completionAudit: true`, a completion claim that passes the evidence check goes to a second agent, `goal-verify`, in its own session. It may use only `read`, `glob` and `grep`, and answers `[audit:approved]` or `[audit:rejected]` with a reason. An approved goal is closed. A rejected one pauses with `audit rejected`; fix the gap and run `/goal resume`.
+With `completionAudit: true`, a completion claim that passes the evidence check goes to a second agent, `goal-verify`, in its own session. It may use only `read`, `glob` and `grep`, and answers `[audit:approved]` or `[audit:rejected]` with a reason. An approved goal is closed. A rejected one pauses with `audit rejected`. The agent may resume it, fix the gap and claim completion again. After three rejections in a row it can do neither, and the goal waits for your `/goal resume` or `/goal edit`. A verifier that fails or times out counts as a rejection too, unless `failurePolicy` is `"approve"`.
 
 - **It cannot run commands.** "The tests pass" is only as good as what the files show.
 - **It rejects when in doubt.** An unavailable API, provider error, timeout or unclear verdict rejects. `failurePolicy: "approve"` changes this for failures to run, never for a negative or unclear verdict.
@@ -245,10 +249,10 @@ That is 11 tools on OpenCode 1 and 9 on OpenCode 2. They act on the same goals a
 
 **What the agent cannot do:**
 
-- `goal_resume` keeps the limits already used. It is refused when a limit is reached (`limit_reached`), or when you stopped the goal with `/goal pause`, Esc or a rejected permission (`held_by_user`).
+- `goal_resume` keeps the limits already used. It is refused when a limit is reached (`limit_reached`), or when you stopped the goal with `/goal pause`, Esc, a rejected permission or a dismissed question (`held_by_user`).
 - `goal_set` works only in a turn that your own message started, and cannot set limits above the ones you configured. In such a turn it can replace the goal, and the new one starts with fresh limits at the configured values, whatever flags the old goal had.
-- `goal_set` is refused in a subagent's session, and when OpenCode cannot look up the session (`agent_authority`).
-- After three rejected completions in a row, the agent can neither resume the goal nor claim completion (`audit_retry_limit`) until you run `/goal resume` or `/goal edit`.
+- `goal_set` is refused in a subagent's session (`agent_authority`), because a goal there would run outside the limits of the main session. It is also refused when the plugin asks OpenCode whether the session is a subagent's and gets no answer.
+- After three rejected completions in a row, the agent can neither resume the goal nor claim completion (`audit_retry_limit`) until you run `/goal resume` or `/goal edit`. The count is saved, so a restart does not clear it.
 - `update_goal` cannot change the objective of a goal that you stopped.
 - With `agentGoalAuthority: "status"`, it cannot replace, edit or clear a goal. It can still complete, block, pause or resume one, and start one when there is none. With the default, `"full"`, it can rewrite the objective. The built-in verifier then sees both versions and is told that the original decides, even if you asked the agent for the change in chat. Use `/goal edit` to change what the goal is. In a turn that you started, the agent can also replace the goal, and the new one starts a new count of rejections.
 
@@ -288,13 +292,13 @@ The location is the first of these that is set: the `stateFilePath` option, the 
   state.json.lock.claims-v2/  which process owns the lock
 ```
 
-- **Access.** Folders and files are readable by your user only, where the system supports that. They are not encrypted and are not synced between machines. When the plugin creates the default `.opencode/goals` folder, it puts a `.gitignore` in it. For a folder from an older version, or a custom path inside a repository, add one yourself.
-- **Recovery.** If `state.json` is missing or damaged, unfinished goals are rebuilt from the event log. A damaged file is kept as `state.json.corrupt.*`. Completed and blocked events are written to the log before the state file, so they survive a failed save. A single damaged goal in an otherwise valid file is rebuilt the same way, with fresh counters. A log entry can be up to 64 KB. Recovered goals are always paused, including the next goal of a sequence.
+- **Access.** Folders and files are readable by your user only, where the system supports that. They are not encrypted and are not synced between machines. When the plugin creates the default `.opencode/goals` folder, it puts a `.gitignore` with the line `*` in it, so git ignores the whole folder. It never adds one to a folder that already exists or to a custom path; for those, add the folder to your own `.gitignore`.
+- **Recovery.** If `state.json` is missing or damaged, unfinished goals are rebuilt from the event log. A damaged file is kept as `state.json.corrupt.*`. Completed and blocked events are written to the log before the state file, so they survive a failed save. A single damaged goal in an otherwise valid file is rebuilt the same way, with fresh counters, and a copy of the file is kept. A log entry can be up to 64 KB. Recovered goals are always paused, including the next goal of a sequence.
 - **Migration.** On first use in a project with no saved goals, the plugin moves goals from `~/.opencode-goal-plugin/state.json` and `${XDG_STATE_HOME:-~/.local/state}/opencode-goal-plugin/state.json`, and renames the old files to `.migrated…`. It does not do this if you set the location yourself.
 
 **One process per session.** If a second OpenCode process opens the same session, chat and other tools work there, but goal commands and tools answer that another process owns it (`session_owned_elsewhere`). When the first process exits, run the command again. To work in parallel, fork: `opencode --continue --fork` or `opencode --session <id> --fork`. A lock is never taken over just because it is old. On OpenCode 2, a reload in the same process hands the session over by itself, with the goal paused.
 
-**If storage does not work** (read-only project, full disk, `.opencode` is a symbolic link, or a file system without hard links or exact timestamps), goal commands answer `persistence_unavailable` and everything else keeps working. The log has the path and the error. The same happens if a saved file exists but cannot be read: it is left alone, and the next goal command tries again. If you delete the goals folder while a goal runs, that goal stops until the next goal command. Set `stateFilePath` to a folder you can write to, or set `persistState` to `false`.
+**If storage does not work** (read-only project, full disk, `.opencode` is a symbolic link, or a file system without hard links or exact timestamps), goal commands answer `persistence_unavailable` and everything else keeps working. The log has the path and the error. The same happens if a saved file exists but cannot be read: it is left alone, and the next goal command tries again. If you delete the goals folder while a goal runs, that goal stops. Run `/goal status` to see whether it is still there: if the plugin saved it once more before it noticed, it comes back paused; otherwise it is gone. Set `stateFilePath` to a folder you can write to, or set `persistState` to `false`.
 
 **Lock format.** `state.json.lock` is a hard-linked file dated in the future (1 January 2038; older files dated 2100 are accepted), which stops older releases from taking the lock. A file within 30 seconds of its date, or past it, is refused. Current releases decide ownership from the claim files alone. Older, incomplete or changed layouts are refused, not rewritten. Run the same plugin version in every process that shares a session. More in the [compatibility policy](compatibility.md#supported-package-surface).
 

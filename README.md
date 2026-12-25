@@ -73,7 +73,7 @@ Keep the version number. OpenCode installs an entry without one once and then st
 | `/goal add <objective>` | Start another goal and put the current one in the background. |
 | `/goal list`, `/goal focus <number>` | See all goals; switch to one. Only the focused goal runs. |
 | `/goal sequence a; b; c` | Run goals one after another. |
-| `/goal help` | List the commands and flags. Changes nothing. |
+| `/goal help` | List the commands and flags. Changes nothing. Type it alone: `/goal help me with x` starts a goal. |
 
 If you type a message while a goal is running, the goal pauses so that it does not talk over you. `/goal resume` hands control back.
 
@@ -115,13 +115,13 @@ Elapsed: 0s/900s
 | Cost | Off | One wrap-up message, then pause |
 | Turns with no tool use | 2 in a row | Pause |
 | Turns with almost no output and nothing new | 2 in a row | Pause |
-| Failed prompts | 3 in a row | Pause |
+| Prompts that OpenCode refuses | 3 in a row | Pause. Before that, the plugin tries again by itself after a few seconds |
 
 Know these before you leave it alone:
 
 - Limits are checked **between** turns. One long turn can pass the time or cost limit by any amount.
 - Spending by subagents and by the verifier is not counted, and the cost limit does nothing if your provider reports no cost. For a hard limit, set one with your provider too.
-- The agent cannot raise these limits, or resume a goal that you stopped with `/goal pause` or Esc. It can start a new goal in a turn that your own message opened; set `agentGoalAuthority` to `"status"` to keep it from replacing yours.
+- The agent cannot raise these limits, or resume a goal that you stopped with `/goal pause` or Esc. It can start a new goal in a turn that your own message opened; set `agentGoalAuthority` to `"status"` to keep it from replacing yours. A subagent cannot start a goal at all.
 
 ## Checking that the work is done
 
@@ -139,7 +139,7 @@ To have the work checked, turn on `completionAudit`. On OpenCode 2:
 
 On OpenCode 1, use `"plugin": [["opencode-goal-plugin@0.11.5", { "completionAudit": true }]]` and keep the `command` entry.
 
-A second agent in its own session then reads and searches the files before the goal is closed. If it rejects the claim, fails or times out, the goal pauses with the reason. It cannot run commands, so it cannot confirm "the tests pass" by running them. On OpenCode 2 it refuses to run if your global `permission` config has an `allow` or `ask` rule. It needs the option `registerAgents` left on and no agent of your own named `goal-verify`. [Details, and how to supply your own check](docs/reference.md#completion-verifier).
+A second agent in its own session then reads and searches the files before the goal is closed. If it rejects the claim, fails or times out, the goal pauses with the reason. The agent may resume and try again, but after three rejections in a row only you can continue the goal. It cannot run commands, so it cannot confirm "the tests pass" by running them. On OpenCode 2 it refuses to run if your global `permission` config has an `allow` or `ask` rule. It needs the option `registerAgents` left on and no agent of your own named `goal-verify`. [Details, and how to supply your own check](docs/reference.md#completion-verifier).
 
 ## Common options
 
@@ -157,11 +157,11 @@ A second agent in its own session then reads and searches the files before the g
 
 ## Where goals are saved
 
-Goals are saved in `.opencode/goals/` in the project, one folder per session. The files hold your goal text and the agent's notes, so keep that folder out of git. When the plugin creates it, it adds a `.gitignore` inside. If the folder is from an older version, add it to your own `.gitignore`. After a restart, a goal that was running comes back paused; `/goal resume` continues it. If the same session is open in two OpenCode processes, only the first can use goals. [How saving and locking work](docs/reference.md#saved-state).
+Goals are saved in `.opencode/goals/` in the project, one folder per session. The files hold your goal text and the agent's notes, so keep that folder out of git. When the plugin creates the folder, it puts a `.gitignore` inside that keeps everything in it out of git. A folder made by an older version does not get one, so add `.opencode/goals/` to your own `.gitignore`. After a restart, a goal that was running comes back paused; `/goal resume` continues it. If the same session is open in two OpenCode processes, only the first can use goals. [How saving and locking work](docs/reference.md#saved-state).
 
 ## If a goal stops
 
-Run `/goal status`. It gives the reason: your own message or pause, a limit, a stall, a blocker, a provider error or a rejected check. Fix that, then run `/goal resume`. For "another process owns this session" and storage errors, see [troubleshooting](docs/reference.md#troubleshooting). `npx opencode-goal-plugin` checks the package and looks for an outdated cached copy.
+Run `/goal status`. It gives the reason: your own message or pause, a question or permission request you turned down, a limit, a stall, a blocker, a provider error or a rejected check. Fix that, then run `/goal resume`. For "another process owns this session" and storage errors, see [troubleshooting](docs/reference.md#troubleshooting). `npx opencode-goal-plugin` checks the package and looks for an outdated cached copy.
 
 Before you post state files or logs in an issue, read them: they can contain your goal text and local paths. Security reports go through [SECURITY.md](SECURITY.md).
 
@@ -169,7 +169,7 @@ Before you post state files or logs in an issue, read them: they can contain you
 
 - **One core for two hosts.** OpenCode 1 and 2 have different plugin interfaces. `src/v2-bridge.js` translates version 2's into version 1's, so the goal logic exists once.
 - **Saved state that survives crashes.** State files are replaced in one step, and an append-only event log rebuilds a damaged one. A lock per session keeps two processes from writing the same goal. If the plugin does not recognize a lock, it leaves it alone and stays inactive.
-- **Tests that are themselves tested.** `npm run test:mutation` puts 136 deliberate bugs into the code ([the list](scripts/mutation-contract.mjs)), one at a time, and fails unless a test catches each one.
+- **Tests that are themselves tested.** `npm run test:mutation` puts 164 deliberate bugs into the code ([the list](scripts/mutation-contract.mjs)), one at a time, and fails unless a test catches each one.
 - **CI** runs the test suite on Node 18, 20, 22 and 24 on Linux, and the file and locking tests on macOS and Windows too.
 - **Runs against real OpenCode servers.** `npm run smoke:v2-host` ([setup](docs/compatibility.md#running-the-live-acceptance-test)) starts a real OpenCode 2 server with a scripted model, so it costs nothing. It tests the plugin, not how well a model works towards a goal. It was run on 2.0.16, 2.0.26 and 2.2.2. A longer run of about 2.5 hours, also with a scripted model, added failed writes and reloads in the middle of a goal ([#81](https://github.com/william-ricchiuti/OpenCode-goal-plugin/issues/81)).
 

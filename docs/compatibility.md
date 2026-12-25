@@ -176,10 +176,14 @@ Event normalization, because V2 renamed or removed the V1 event types:
 `session.execution.started` → `session.status: busy`,
 `session.execution.failed` → `session.error`, `session.execution.interrupted`
 → `session.error` (`MessageAbortedError`), `session.compaction.ended` →
-`session.compacted`, `session.step.ended` → `message.updated` (usage and
+`session.compacted`, `session.moved` to another folder → `session.error`
+(`SessionInterruptedError`, which pauses the goal), `session.step.ended` → `message.updated` (usage and
 progress), `session.agent.selected`/`session.model.selected` →
 `session.updated`, with `permission.replied`, `session.status`, and
-`session.idle` passed through.
+`session.idle` passed through. A child session that fails, is interrupted or is
+deleted also produces a `session.idle`, so that a goal waiting for it continues.
+Events of one session are passed on in order, and one session does not wait for
+another.
 
 ### Divergences from OpenCode 1
 
