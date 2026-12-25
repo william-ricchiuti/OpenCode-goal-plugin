@@ -1468,6 +1468,8 @@ function exhaustedBudget(goal) {
 // agent tool may do; opening a new window is the user's call (resetGoalBudget).
 function continueGoalWithinBudget(goal) {
   goal.runId = randomUUID()
+  // A retry still waiting belongs to the old run and would do nothing.
+  cancelContinuationRetry(goal.sessionID)
   // From here on the turn works for the goal, whoever opened it.
   const { unchargedTurns } = currentRuntime()
   for (const [messageID, sessionID] of unchargedTurns) {
@@ -3950,6 +3952,8 @@ function buildAgentToolHandlers({
       // An objective edit invalidates work and audit verdicts in flight without
       // resetting the user's budget or changing the registry identity.
       goal.runId = randomUUID()
+      // A retry still waiting belongs to the old run and would do nothing.
+      cancelContinuationRetry(sessionID)
       goal.continuationClaim = null
       // Deliberately NOT clearing goal.stopped or goal.stopReason: updating the
       // objective does not un-stop a goal. Use status='resumed' to explicitly

@@ -74,3 +74,40 @@ test("a transcript read that fails for both idle events of a turn counts as one 
   assert.equal(host.prompts.length, 1)
   await host.dispose()
 })
+
+for (const [name, change] of [
+  ["changes the objective", (tool) => tool("update_goal", { objective: "refactor the parser only" })],
+  ["pauses and resumes the goal", async (tool) => {
+    await tool("goal_pause", { reason: "checking" })
+    await tool("goal_resume", {})
+  }],
+]) {
+  test(`a goal keeps its driver when the agent ${name} while a retry is waiting`, async () => {
+    let failures = 0
+    let host
+    host = await createStepHost({
+      options: { minDelayMs: 100, maxPromptFailures: 9 },
+      client: {
+        messages: async () => {
+          if (failures-- > 0) throw new Error("socket hang up")
+          return { data: structuredClone(host?.transcript ?? []) }
+        },
+      },
+    })
+    const tool = (id, args) => host.hooks.tool[id].execute(args, { sessionID: host.sessionID, agent: "build" })
+    await host.command("refactor")
+    await host.step({ text: "one done" })
+    failures = 2
+    await host.hostIdle(10)
+    // The retry waits 200 ms. A command turn starts and ends before that.
+    await host.command("status")
+    host.busy()
+    await host.step({ tool: "goal", during: () => change(tool) })
+    await host.step({ text: "changed" })
+    failures = 2
+    await host.hostIdle(1000)
+    assert.match(await state(host), /active|running/i)
+    assert.equal(host.prompts.length, 1)
+    await host.dispose()
+  })
+}
