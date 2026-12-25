@@ -251,6 +251,17 @@ test("a context overflow OpenCode cannot recover from still pauses the goal", as
   await host.dispose()
 })
 
+test("a context overflow followed by idle with compaction off pauses the goal", async () => {
+  const host = await createStepHost()
+  await host.command("refactor")
+  host.busy()
+  host.publish("session.error", { error: overflow })
+  await host.hostIdle()
+  assert.match(await state(host), /paused/i)
+  assert.equal(host.prompts.length, 0)
+  await host.dispose()
+})
+
 for (const ending of ["hostTurn", "turn"]) {
   test(`an ordered sequence starts its next goal once, without another idle (${ending})`, async () => {
     const host = await createStepHost()

@@ -138,6 +138,7 @@ function createRuntimeState() {
     ownedPluginMessages: new Map(),
     // Continuation prompts handed to the host and not yet seen in chat.message.
     issuedContinuations: new Map(),
+    openOverflows: new Set(),
     continuationRetries: new Map(),
     suppressedCommandAssistants: new Map(),
     ledgerSink: null,
@@ -633,8 +634,8 @@ function terminalEvent(event) {
 
   let error = null
   if (event?.type === "session.error") {
-    // The host compacts and retries by itself; when it cannot, the assistant
-    // message carries the error too.
+    // The host compacts and retries by itself. An overflow that ends in an idle
+    // instead is handled in the event hook.
     if ((event?.properties?.error || event?.data?.error)?.name === "ContextOverflowError") return null
     error = event?.properties?.error || event?.data?.error
   } else if (event?.type === "message.updated") {
@@ -1221,6 +1222,7 @@ function clearRuntimeState() {
   runtime.appliedTitles.clear()
   runtime.pendingCommandTurns.clear()
   runtime.activeCommandTurns.clear()
+  runtime.openOverflows.clear()
   runtime.turnOpeners.clear()
   runtime.ownedPluginMessages.clear()
   runtime.suppressedCommandAssistants.clear()
@@ -6270,6 +6272,23 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       const controlCommandAssistant = updatedMessage
         ? suppressControlCommandAssistant(updatedMessage)
         : false
+
+      if (!passive && eventSessionID) {
+        const { openOverflows, activeCommandTurns } = currentRuntime()
+        const error = event?.type === "session.error" && (event.properties?.error || event.data?.error)
+        if (error?.name === "ContextOverflowError") openOverflows.add(eventSessionID)
+        else if (event.type === "session.compacted") openOverflows.delete(eventSessionID)
+        else if (isIdleEvent(event) && openOverflows.delete(eventSessionID)) {
+          // Idle with no compaction in between: the host gave up on the turn.
+          activeCommandTurns.delete(eventSessionID)
+          await pauseActiveGoal(eventSessionID, {
+            stopReason: "provider error",
+            status: "Goal paused because the context is too long for the model.",
+            history: "Paused after a context overflow that OpenCode did not recover from.",
+          })
+          return
+        }
+      }
 
       const terminal = terminalEvent(event)
       if (terminal?.sessionID) {
