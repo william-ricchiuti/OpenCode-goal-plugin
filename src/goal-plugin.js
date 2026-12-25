@@ -136,6 +136,9 @@ function createRuntimeState() {
     unchargedTurns: new Map(),
     commandOutputs: new WeakMap(),
     ownedPluginMessages: new Map(),
+    // Continuation prompts handed to the host and not yet seen in chat.message.
+    issuedContinuations: new Map(),
+    continuationRetries: new Map(),
     suppressedCommandAssistants: new Map(),
     ledgerSink: null,
     sessionPersistence: new Map(),
@@ -297,6 +300,7 @@ function messageHasToolCall(message) {
 function turnHasToolCall(messages) {
   for (const message of [...(messages || [])].reverse()) {
     const role = messageRole(message)
+    if (role === "user" && isHostUserMessage(message)) continue
     if (role === "user") return false
     if (role === "assistant" && !isCompactionAssistantMessage(message) && messageHasToolCall(message)) {
       return true
@@ -617,8 +621,21 @@ function terminalEvent(event) {
     }
   }
 
+  if (event?.type === "question.rejected") {
+    return {
+      sessionID: getSessionID(event),
+      stopReason: "question dismissed",
+      byUser: true,
+      status: "Goal paused after a question was dismissed.",
+      history: "Paused after OpenCode reported a dismissed question.",
+    }
+  }
+
   let error = null
   if (event?.type === "session.error") {
+    // The host compacts and retries by itself; when it cannot, the assistant
+    // message carries the error too.
+    if ((event?.properties?.error || event?.data?.error)?.name === "ContextOverflowError") return null
     error = event?.properties?.error || event?.data?.error
   } else if (event?.type === "message.updated") {
     error = messageInfoFromEvent(event)?.error
@@ -1154,7 +1171,14 @@ function promoteNextOrderedGoal(sessionID) {
 
 // Discard the currently focused goal entirely (used when it completes or is
 // replaced). Backgrounded goals for the session are left intact.
+function cancelContinuationRetry(sessionID) {
+  const retries = currentRuntime().continuationRetries
+  clearTimeout(retries.get(sessionID))
+  retries.delete(sessionID)
+}
+
 function cleanupGoal(sessionID) {
+  cancelContinuationRetry(sessionID)
   const goal = goalStates.get(sessionID)
   if (goal) {
     // seenTokens entries for this goal's message IDs are intentionally NOT deleted
@@ -1177,6 +1201,7 @@ function cleanupGoal(sessionID) {
 function clearRuntimeState() {
   const runtime = currentRuntime()
   for (const controller of runtime.continuationControllers.values()) controller.abort()
+  for (const sessionID of [...runtime.continuationRetries.keys()]) cancelContinuationRetry(sessionID)
   goalStates.clear()
   sessionGoals.clear()
   sessionArchive.clear()
@@ -3192,7 +3217,11 @@ function isOwnedPluginMessage(message, kind, ownedMessages = currentRuntime().ow
   const id = messageID(message)
   const correlationID = pluginMessageCorrelationID(message, kind)
   if (!id || !correlationID) return false
-  const owner = ownedMessages.get(id)
+  // After a context overflow OpenCode 1 replays the prompt under a new message
+  // id without chat.message, so an unknown id falls back to the correlation id.
+  const owner =
+    ownedMessages.get(id) ||
+    [...ownedMessages.values()].find((entry) => entry.kind === kind && entry.correlationID === correlationID)
   return (
     owner?.kind === kind &&
     owner?.correlationID === correlationID &&
@@ -3234,8 +3263,19 @@ function isPluginCommandMessage(message, ownedMessages = currentRuntime().ownedP
   return isOwnedPluginMessage(message, "command", ownedMessages)
 }
 
+// OpenCode 1 opens a compaction with a user-role message of its own, and may
+// follow it with a synthetic "continue" one. Neither passes chat.message.
+function isHostUserMessage(message) {
+  if (messageRole(message) !== "user") return false
+  const parts = Array.isArray(message?.parts) ? message.parts : []
+  return parts.some(
+    (part) => part?.type === "compaction" || (part?.synthetic === true && part.metadata?.compaction_continue === true),
+  )
+}
+
 function isPluginGeneratedMessage(message, ownedMessages = currentRuntime().ownedPluginMessages) {
   return (
+    isHostUserMessage(message) ||
     isPluginContinuationMessage(message, ownedMessages) ||
     isPluginCommandMessage(message, ownedMessages)
   )
@@ -4965,12 +5005,34 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
   // that is still waiting for a verdict or a delay. Left in place, its guard
   // would swallow the next idle and the goal would sit there with no driver.
   const releaseIdleHandler = (sessionID) => {
+    cancelContinuationRetry(sessionID)
     // A prompt already on its way to the host is past waiting. It needs its
     // token to be recognized as the plugin's own message, and ends by itself.
     if (currentRuntime().promptInFlightSessions.has(sessionID)) return
     currentRuntime().continuationControllers.get(sessionID)?.abort()
     activeContinues.delete(sessionID)
   }
+
+  // A prompt the host refused opens no turn, so no idle event follows it. Try
+  // again after a growing delay; maxPromptFailures bounds the attempts.
+  const retryContinuation = (sessionID, { goalId, runId, promptFailures, options }) => {
+    const runtime = currentRuntime()
+    cancelContinuationRetry(sessionID)
+    const timer = setTimeout(() => {
+      runtime.continuationRetries.delete(sessionID)
+      if (runtime.disposed || !activeGoal(sessionID, goalId, runId)) return
+      if (runtime.sessionStatuses.get(sessionID) !== "idle") return
+      void hooks
+        .event({ event: { type: "session.idle", properties: { sessionID }, [CHILD_WAKE_EVENT_FLAG]: true } })
+        .catch(() => {})
+    }, options.minDelayMs * 2 ** promptFailures)
+    timer.unref?.()
+    runtime.continuationRetries.set(sessionID, timer)
+  }
+
+  // Idle events that arrived while a handler was still busy, keyed to that
+  // handler's token. No other idle may follow, so the handler looks once more.
+  const missedIdles = new Map()
 
   const pauseActiveGoal = async (
     sessionID,
@@ -4996,6 +5058,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       return false
     }
     currentRuntime().continuationControllers.get(sessionID)?.abort()
+    cancelContinuationRetry(sessionID)
     // A goal stopping while deferred must release its watched children, or the
     // watch outlives the goal and a later child idle re-drives a dead loop.
     clearDeferredChildren(sessionID)
@@ -5393,9 +5456,16 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       return { ready: false, messages: commandMessages }
     }
     const commandAssistant = findLatestAssistantMessage(commandMessages)
+    // An overflow replay repeats the command prompt under a new message id.
+    const answersReplay = () =>
+      pluginMessageMatches(
+        commandMessages.find((message) => messageID(message) === messageParentID(commandAssistant)),
+        "command",
+        activeCommandTurn.id,
+      )
     if (
       !commandAssistant ||
-      messageParentID(commandAssistant) !== activeCommandTurn.messageID
+      (messageParentID(commandAssistant) !== activeCommandTurn.messageID && !answersReplay())
     ) {
       return { ready: false, messages: commandMessages }
     }
@@ -5424,6 +5494,8 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
     },
     "chat.params": async (input) => {
       if (!input?.sessionID) return
+      // The title and compaction calls name their own agent, not the user's.
+      if (input.message?.agent && input.agent !== input.message.agent) return
       const loadResult = await ensureSessionLoaded(input.sessionID, {
         executionContext: input,
       })
@@ -5502,6 +5574,11 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         runtime.turnOpeners.set(sessionID, commandTurn.policy === "control" ? "report" : "command")
         const commandGoal = goalStates.get(sessionID)
         if (commandGoal) commandGoal.handoffPending = false
+        // Work on the goal goes on with the agent and model of the turn that (re)started it.
+        if (commandGoal && commandTurn.policy === "work") {
+          commandGoal.executionContext =
+            normalizeExecutionContext(runtime.sessionExecutionContexts.get(sessionID)) || commandGoal.executionContext
+        }
         // Reporting on a paused goal is not work on it.
         if (commandGoal?.stopped && commandTurn.policy === "control" && currentMessageID) {
           setBoundedMessageValue(runtime.unchargedTurns, currentMessageID, sessionID)
@@ -5524,16 +5601,16 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       // Any non-command turn supersedes a prior command guard. Continuations
       // are accepted only while the exact runtime-issued continuation nonce is
       // in flight; public synthetic/metadata fields alone are never trusted.
-      runtime.pendingCommandTurns.delete(sessionID)
+      const continuationID = pluginMessageCorrelationID(message, "continuation")
+      const ownContinuation = Boolean(currentMessageID) && runtime.issuedContinuations.get(continuationID) === sessionID
+      // A command that already ran is still owed its own turn after this one.
+      if (!ownContinuation) runtime.pendingCommandTurns.delete(sessionID)
       runtime.activeCommandTurns.delete(sessionID)
       runtime.turnOpeners.set(sessionID, "user")
       const interruptedGoal = goalStates.get(sessionID)
       if (loadResult.kind !== "active") return
-      const continuationID = activeContinues.get(sessionID)
-      if (
-        currentMessageID &&
-        pluginMessageMatches(message, "continuation", continuationID)
-      ) {
+      if (ownContinuation) {
+        runtime.issuedContinuations.delete(continuationID)
         runtime.turnOpeners.set(sessionID, "continuation")
         rememberOwnedPluginMessage(message, sessionID, "continuation", continuationID)
         return
@@ -6158,7 +6235,17 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       if (!passive && event?.type === "session.status") {
         const sessionID = getSessionID(event)
         const status = event?.properties?.status?.type || event?.data?.status?.type
+        const previous = currentRuntime().sessionStatuses.get(sessionID)
         if (sessionID && status) currentRuntime().sessionStatuses.set(sessionID, status)
+        if (status === "idle" && previous === "retry") {
+          await pauseActiveGoal(sessionID, {
+            stopReason: "user interrupted",
+            byUser: true,
+            status: "Goal paused after user interruption.",
+            history: "Paused after the turn was stopped while OpenCode was waiting to retry.",
+          })
+          return
+        }
       }
 
       if (event?.type === "session.updated") {
@@ -6252,7 +6339,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           await retireCompletedCommandTurnOnIdle(
             eventSessionID,
             defaultGoalOptions.maxRecentMessages,
-          )
+          ).catch((error) => logPluginError(client, "Failed to read a finished command turn", error))
         }
         return
       }
@@ -6329,7 +6416,12 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         const runtime = currentRuntime()
 
         const goal = goalStates.get(currentSessionID)
-        if (!goal) return
+        if (!goal) {
+          // Spent before any goal existed: a repeat must not bill the next one.
+          const spent = totalTokensForMessage(message)
+          if (spent > 0) setBoundedMessageValue(seenTokens, currentMessageID, spent)
+          return
+        }
 
         // Any message traffic for this goal marks the current compaction epoch
         // as having seen activity, which is what lets an identity-less
@@ -6514,16 +6606,44 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       const commandMessageLimit =
         goalStates.get(sessionID)?.options.maxRecentMessages ||
         defaultGoalOptions.maxRecentMessages
-      const commandTurnState = await retireCompletedCommandTurnOnIdle(
-        sessionID,
-        commandMessageLimit,
-      )
+      let commandTurnState
+      try {
+        commandTurnState = await retireCompletedCommandTurnOnIdle(
+          sessionID,
+          commandMessageLimit,
+        )
+      } catch (error) {
+        await logPluginError(client, "Failed to read a finished command turn", error)
+        const waitingGoal = goalStates.get(sessionID)
+        if (!waitingGoal || waitingGoal.stopped || runtime.disposed) return
+        waitingGoal.promptFailures += 1
+        const failure = `Auto-continue failed: ${error?.message || error}`
+        if (waitingGoal.promptFailures >= waitingGoal.options.maxPromptFailures) {
+          await pauseActiveGoal(sessionID, {
+            stopReason: "auto-continue failures",
+            status: `${failure}; paused after ${waitingGoal.promptFailures} failure(s).`,
+            history: failure,
+          })
+        } else {
+          waitingGoal.lastStatus = failure
+          retryContinuation(sessionID, waitingGoal)
+          await persist(sessionID)
+        }
+        return
+      }
       if (!commandTurnState.ready) return
       let commandMessages = commandTurnState.messages
 
       const goal = goalStates.get(sessionID)
-      if (!goal || activeContinues.has(sessionID)) return
+      if (!goal) return
+      if (activeContinues.has(sessionID)) {
+        missedIdles.set(sessionID, activeContinues.get(sessionID))
+        return
+      }
       let handoffStop = null
+      // The promoted goal to drive, and whether a prompt went out or was refused.
+      let promotedNext = null
+      let attempted = false
       if (goal.stopped) {
         const handoffMessages = await handoffReport(sessionID, goal, commandMessages)
         if (!handoffMessages || !goal.stopped || activeContinues.has(sessionID)) return
@@ -6543,6 +6663,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       let claimedSourceAssistantMessageID = ""
       let claimedCompactionEpoch = -1
       activeContinues.set(sessionID, continueToken)
+      cancelContinuationRetry(sessionID)
       currentRuntime().continuationControllers.set(sessionID, continueController)
       try {
         const hostMessages =
@@ -6756,6 +6877,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
               }
               return
             }
+            promotedNext = promoted
             const activePromoted = promoted
               ? activeGoal(sessionID, promoted.goalId, promoted.runId)
               : null
@@ -6883,6 +7005,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
             )
             claimedGoal.handoffPending = true
             currentRuntime().promptInFlightSessions.add(sessionID)
+            setBoundedMessageValue(currentRuntime().issuedContinuations, continueToken, sessionID)
             let response
             try {
               response = await sessionApi.promptAsync(sessionID, {
@@ -7159,8 +7282,10 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           }
         }
 
+        attempted = true
         if (budgetWrapup) activeGoalBeforePrompt.handoffPending = true
         currentRuntime().promptInFlightSessions.add(sessionID)
+        setBoundedMessageValue(currentRuntime().issuedContinuations, continueToken, sessionID)
         let response
         try {
           response = await sessionApi.promptAsync(sessionID, {
@@ -7226,6 +7351,8 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           }
         }
         await persist(sessionID)
+        const refusedGoal = response.error ? activeGoal(sessionID, goalID, runID) : null
+        if (refusedGoal) retryContinuation(sessionID, refusedGoal)
         if (promptFailurePausedGoal) {
           announceLifecycle(sessionID, "Goal paused — repeated auto-continue failures.", {
             goal: promptFailurePausedGoal,
@@ -7236,6 +7363,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           })
         }
       } catch (error) {
+        attempted = true
         const activeGoalAfterError = currentGoal(sessionID, goalID, runID)
         if (activeGoalAfterError) {
           if (
@@ -7259,6 +7387,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
             activeGoalAfterError.lastStatus = `${message}; paused after ${activeGoalAfterError.promptFailures} failure(s). Run /${commandName} resume to retry.`
           }
           await persist(sessionID)
+          if (activeGoal(sessionID, goalID, runID)) retryContinuation(sessionID, activeGoalAfterError)
           if (activeGoalAfterError.stopped && activeGoalAfterError.stopReason === "auto-continue failures") {
             announceLifecycle(sessionID, "Goal paused — repeated auto-continue failures.", {
               goal: activeGoalAfterError,
@@ -7282,6 +7411,21 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         }
         if (currentRuntime().continuationControllers.get(sessionID) === continueController) {
           currentRuntime().continuationControllers.delete(sessionID)
+        }
+        const missedIdle = missedIdles.get(sessionID) === continueToken
+        if (missedIdle) missedIdles.delete(sessionID)
+        const nextGoal = promotedNext
+          ? activeGoal(sessionID, promotedNext.goalId, promotedNext.runId)
+          : missedIdle && !attempted && !continueController.signal.aborted
+            ? activeGoal(sessionID, goalID, runID)
+            : null
+        if (
+          nextGoal &&
+          !currentRuntime().disposed &&
+          !activeContinues.has(sessionID) &&
+          currentRuntime().sessionStatuses.get(sessionID) === "idle"
+        ) {
+          await hooks.event({ event: { type: "session.idle", properties: { sessionID } } })
         }
       }
     },
@@ -7497,6 +7641,7 @@ function bindHooksToRuntime(hooks, runtime) {
     if (runtime.disposed) return
     runtime.disposed = true
     for (const controller of runtime.continuationControllers.values()) controller.abort()
+    for (const sessionID of [...runtime.continuationRetries.keys()]) cancelContinuationRetry(sessionID)
     await Promise.allSettled([...runtime.sessionLoadPromises.values()])
     for (const persistence of runtime.sessionPersistence.values()) {
       await persistence.persistChain.catch(() => false)

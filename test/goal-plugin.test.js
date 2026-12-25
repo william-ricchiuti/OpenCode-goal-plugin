@@ -8076,17 +8076,11 @@ test("completing the focused ordered goal auto-promotes the next, then ends the 
   await runGoal(hooks, sid, "sequence alpha; beta; gamma")
   assert.equal(currentGoal(sid).condition, "alpha")
 
-  await idleOnce(hooks, sid) // completes alpha → promotes beta
+  await idleOnce(hooks, sid) // completes alpha → promotes beta and starts it
   assert.equal(currentGoal(sid).condition, "beta")
   assert.equal(currentGoal(sid).stopped, false)
 
-  await idleOnce(hooks, sid) // repeated alpha message is only an activation boundary
-  assert.equal(currentGoal(sid).condition, "beta")
-
   await idleOnce(hooks, sid) // distinct beta completion → promotes gamma
-  assert.equal(currentGoal(sid).condition, "gamma")
-
-  await idleOnce(hooks, sid) // repeated beta message is only an activation boundary
   assert.equal(currentGoal(sid).condition, "gamma")
 
   await idleOnce(hooks, sid) // distinct gamma completion → sequence exhausted
