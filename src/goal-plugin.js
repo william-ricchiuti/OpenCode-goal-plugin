@@ -273,11 +273,37 @@ const GOAL_FLAG_SPECS = {
   },
 }
 
+// Whether `args` is the subcommand `word`, alone or followed by any whitespace.
+function isSubcommand(args, word) {
+  return args.toLowerCase().startsWith(word) && (args.length === word.length || /\s/.test(args[word.length]))
+}
+
+// Phone keyboards turn "--" into a dash. It counts as "--" only right before a
+// known flag name, so an ordinary dash in an objective stays a dash.
+function restoreTypedDashes(token) {
+  const name = token.match(/^[–—]([a-zA-Z-]+)(?==|$)/)?.[1]
+  return name && Object.hasOwn(GOAL_FLAG_SPECS, `--${name}`) ? `--${token.slice(1)}` : token
+}
+
+// Splits a sequence at newlines and `;`, except inside quotes and code fences.
+// A quote opens only at the start of a word, so `5" screws` opens nothing.
+function splitObjectives(text) {
+  const objectives = [""]
+  const pieces = text.matchAll(
+    /```[\s\S]*?```|(?<![^\s;([{])(?:"[^"]*"|[“”„][^“”„]*[“”]|'[^'\n]*')(?![\p{L}\p{N}])|[\s\S]/gu,
+  )
+  for (const [piece] of pieces) {
+    if (piece === "\n" || piece === ";") objectives.push("")
+    else objectives[objectives.length - 1] += piece
+  }
+  return objectives.map((objective) => unquoteWhole(objective.trim())).filter(Boolean)
+}
+
 // Goal flags in text that is stored as it is, outside quotes and code fences.
 function goalFlagsIn(text) {
-  const unquoted = String(text).replace(/```[\s\S]*?```|"[^"]*"/g, " ")
-  const flags = unquoted.match(/(?<=^|\s)--[a-z-]+(?==|\s|$)/gi) || []
-  return [...new Set(flags)].filter((flag) => Object.hasOwn(GOAL_FLAG_SPECS, flag.toLowerCase()))
+  const unquoted = String(text).replace(/```[\s\S]*?```|"[^"]*"|[“”„][^“”„]*[“”]/g, " ")
+  const flags = unquoted.match(/(?<=^|\s)(?:--|[–—])[a-z-]+(?==|\s|$)/gi) || []
+  return [...new Set(flags.map((flag) => flag.replace(/^[–—]/, "--")))].filter((flag) => Object.hasOwn(GOAL_FLAG_SPECS, flag.toLowerCase()))
 }
 
 // OpenCode message parts are a discriminated union tagged by `type`. A tool
@@ -397,7 +423,7 @@ function buildGoalCommandNotice(goal, { heldLabel = "", replacedGoal = null, com
     `Limits: ${goal.options.maxTurns} auto-continues, ${Math.round(
       goal.options.maxDurationMs / 1000,
     )}s, ${goal.options.maxTokens.toLocaleString()} context tokens${
-      goal.options.maxCostUsd > 0 ? `, $${goal.options.maxCostUsd.toFixed(2)} cost` : ""
+      goal.options.maxCostUsd > 0 ? `, $${formatUsd(goal.options.maxCostUsd)} cost` : ""
     }.`,
   ]
     .filter((line) => line !== null)
@@ -557,6 +583,13 @@ function formatCompactTokens(tokens) {
   return `${millions < 10 ? millions.toFixed(1) : Math.round(millions)}m`
 }
 
+// Dollars with two decimals, or with enough of them to show an amount below $1.
+function formatUsd(amount) {
+  if (!(amount > 0 && amount < 1)) return amount.toFixed(2)
+  const digits = Math.min(12, 2 - Math.floor(Math.log10(amount)))
+  return amount.toFixed(digits).replace(/(\.\d\d\d*?)0+$/, "$1")
+}
+
 // Blocked and paused are distinct to a watching human: one needs input, the
 // other just needs a resume.
 function goalStatusIcon(goal) {
@@ -673,13 +706,13 @@ function terminalEvent(event) {
 function summarizeText(text, limit = CHECKPOINT_CHAR_LIMIT) {
   const normalized = String(text || "").replace(/\s+/g, " ").trim()
   if (!normalized) return ""
-  return normalized.length > limit ? `${normalized.slice(0, limit - 1)}…` : normalized
+  return normalized.length > limit ? `${normalized.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, "")}…` : normalized
 }
 
 function summarizeTailText(text, limit = CHECKPOINT_CHAR_LIMIT) {
   const normalized = String(text || "").replace(/\s+/g, " ").trim()
   if (!normalized) return ""
-  return normalized.length > limit ? `…${normalized.slice(-(limit - 1))}` : normalized
+  return normalized.length > limit ? `…${normalized.slice(-(limit - 1)).replace(/^[\uDC00-\uDFFF]/, "")}` : normalized
 }
 
 function formatTimestamp(timestamp) {
@@ -969,7 +1002,7 @@ function formatStatus(
     formatUsage(goal.usage),
     ...(costCapFor(goal)
       ? [
-          `Cost budget: ${costCapFor(goal).known ? `$${costCapFor(goal).spent.toFixed(4)}` : "unknown"}/$${costCapFor(goal).limit.toFixed(2)}`,
+          `Cost budget: ${costCapFor(goal).known ? `$${costCapFor(goal).spent.toFixed(4)}` : "unknown"}/$${formatUsd(costCapFor(goal).limit)}`,
         ]
       : []),
     `Elapsed: ${elapsed}s/${Math.round(goal.options.maxDurationMs / 1000)}s`,
@@ -1038,7 +1071,7 @@ function stopReason(goal) {
   }
   if (goal.totalTokens >= goal.options.maxTokens) return `max context tokens reached (${goal.options.maxTokens.toLocaleString()})`
   const costCap = costCapFor(goal)
-  if (costCap && costCap.reached) return `max cost reached ($${costCap.limit.toFixed(2)})`
+  if (costCap && costCap.reached) return `max cost reached ($${formatUsd(costCap.limit)})`
   return null
 }
 
@@ -1506,7 +1539,14 @@ function toNonNegativeInteger(value, fallback = 0) {
 }
 
 function stripWrappingQuotes(value) {
-  return value.replace(/^["']|["']$/g, "")
+  return value.replace(/^["'“”„]|["'“”]$/g, "")
+}
+
+// Removes quotes only when one pair wraps the whole text, so quotes inside an
+// objective (`"a" and "b"`) are kept.
+function unquoteWhole(text) {
+  const match = text.match(/^(?:"([^"]*)"|'([^']*)'|[“”„]([^“”„]*)[“”])$/)
+  return match ? (match[1] ?? match[2] ?? match[3]).trim() : text
 }
 
 function normalizeOptions(options = {}) {
@@ -2525,10 +2565,20 @@ async function logPluginDebug(client, message, error) {
 // a flag value, so a command line can be quoted inside an objective.
 function parseGoalArguments(args, defaults) {
   const parts = Array.from(
-    args.matchAll(/```([\s\S]*?)```|"[^"]*"|'[^']*'|\S+/g),
-    (match) => ({ value: match[1] ?? match[0], literal: match[1] !== undefined }),
+    args.matchAll(
+      /```([\s\S]*?)```|(?:--|[–—])[a-zA-Z-]+=(?:"[^"]*"|'[^']*'|[“”„][^“”„]*[“”])|"[^"]*"|'[^']*'|[“”„][^“”„]*[“”]|\S+/g,
+    ),
+    (match) => ({
+      value: match[1] ?? restoreTypedDashes(match[0]),
+      literal: match[1] !== undefined,
+      start: match.index,
+      end: match.index + match[0].length,
+    }),
   )
-  const condition = []
+  // The objective keeps its own spacing and quotes; only flags are taken out.
+  let condition = ""
+  let conditionStart = null
+  let conditionEnd = 0
   const options = { ...defaults }
   const meta = { ...GOAL_META_DEFAULTS }
   const errors = []
@@ -2610,10 +2660,16 @@ function parseGoalArguments(args, defaults) {
       continue
     }
 
-    condition.push(literal ? part.trim() : stripWrappingQuotes(part))
+    if (conditionStart === null) conditionStart = parts[i]
+    else {
+      const gap = args.slice(conditionEnd, parts[i].start)
+      condition += /\S/.test(gap) ? (gap.includes("\n") ? "\n" : " ") : gap
+    }
+    condition += literal ? part.trim() : part
+    conditionEnd = parts[i].end
   }
 
-  const parsedCondition = condition.join(" ").trim()
+  const parsedCondition = conditionStart?.literal ? condition.trim() : unquoteWhole(condition.trim())
   if (parsedCondition.length > MAX_GOAL_OBJECTIVE_LENGTH) {
     errors.push(`Goal objective must be ${MAX_GOAL_OBJECTIVE_LENGTH} characters or fewer`)
   }
@@ -2663,7 +2719,7 @@ function buildLimitWarning(goal) {
   }
   const costCap = costCapFor(goal)
   if (costCap?.known && costCap.remaining <= costCap.limit * 0.1) {
-    warnings.push(`$${costCap.remaining.toFixed(2)} of the $${costCap.limit.toFixed(2)} cost budget remaining`)
+    warnings.push(`$${formatUsd(costCap.remaining)} of the $${formatUsd(costCap.limit)} cost budget remaining`)
   }
 
   return warnings.length ? ` Limits are near: ${warnings.join(", ")}.` : ""
@@ -2759,7 +2815,7 @@ function buildContinueMessage(
     `turns_remaining: ${remainingTurns}`,
     `tokens_remaining: ${remainingTokens}`,
     ...(costCapFor(goal)
-      ? [`cost_remaining_usd: ${costCapFor(goal).known ? costCapFor(goal).remaining.toFixed(2) : "unknown"}`]
+      ? [`cost_remaining_usd: ${costCapFor(goal).known ? formatUsd(costCapFor(goal).remaining) : "unknown"}`]
       : []),
     `elapsed_seconds: ${elapsedSeconds}`,
     "</progress_budget>",
@@ -2853,7 +2909,7 @@ function buildCompactionContext(goal) {
     buildGoalBlock(goal),
     `Goal status: ${goal.stopped ? goal.stopReason || "stopped" : "active"}.`,
     `Auto-continues used: ${goal.turnCount}/${goal.options.maxTurns}. Context tokens: ${goal.totalTokens}/${goal.options.maxTokens}. Elapsed: ${elapsedSeconds}s.${
-      costCapFor(goal) ? ` Cost: ${costCapFor(goal).known ? `$${costCapFor(goal).spent.toFixed(2)}` : "unknown"}/$${costCapFor(goal).limit.toFixed(2)}.` : ""
+      costCapFor(goal) ? ` Cost: ${costCapFor(goal).known ? `$${formatUsd(costCapFor(goal).spent)}` : "unknown"}/$${formatUsd(costCapFor(goal).limit)}.` : ""
     }`,
     goal.lastCheckpoint ? `Latest checkpoint: ${escapeGoalText(summarizeText(goal.lastCheckpoint.summary, 200))}` : null,
     ...buildCompactionProgressSummary(goal),
@@ -2903,6 +2959,9 @@ function extractCompletionEvidence(text) {
 }
 
 function formatArgumentErrors(errors) {
+  if (errors.length && errors.every((error) => error.endsWith("characters or fewer"))) {
+    return ["The goal text is too long. Nothing was changed.", ...errors.map((error) => `- ${error}`)].join("\n")
+  }
   return [
     "Goal flags could not be parsed.",
     ...errors.map((error) => `- ${error}`),
@@ -4294,6 +4353,36 @@ function buildAgentTools(
   }
 }
 
+// Goals added in the background stay live when no goal is in focus.
+function noFocusedGoalMessage(sessionID, commandName, lead = "No active goal.") {
+  const waiting = listSessionGoals(sessionID).length
+  if (!waiting) return `${lead} Set one with \`/${commandName} <condition>\`.`
+  return (
+    `${lead} ${waiting} goal${waiting === 1 ? " is" : "s are"} waiting in the background. ` +
+    `Run \`/${commandName} list\` to see ${waiting === 1 ? "it" : "them"}, then \`/${commandName} focus <number>\` to work on one.`
+  )
+}
+
+function formatCommandHelp(commandName) {
+  const command = `/${commandName}`
+  return [
+    "Goal commands (nothing was changed):",
+    `- ${command} <objective>: set a goal and start on it`,
+    `- ${command} status, ${command} history: show the goal, or its recent events`,
+    `- ${command} pause, ${command} resume: stop it, or continue it with fresh limits`,
+    `- ${command} edit <objective>: change the objective`,
+    `- ${command} add <objective>: start another goal and keep this one in the background`,
+    `- ${command} list, ${command} focus <number>: show all goals, or switch to one`,
+    `- ${command} sequence <first>; <second>: work through several goals in order`,
+    `- ${command} clear: discard all goals`,
+    "",
+    "Flags when setting or adding a goal:",
+    "- Limits: --max-turns, --max-minutes, --max-duration-ms, --max-tokens, --budget 100k, --max-cost 2.50",
+    "- Pace and stalls: --cooldown-ms, --no-progress-threshold, --no-progress-turns, --no-tool-turns",
+    '- Meaning: --success "...", --constraints "...", --mode normal|ordered',
+  ].join("\n")
+}
+
 function formatGoalList(sessionID, commandName = "goal") {
   const goals = listSessionGoals(sessionID)
   const focusedId = goalStates.get(sessionID)?.goalId || null
@@ -4541,7 +4630,88 @@ function createChildSessionAuditor(
   }
 }
 
-async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) {
+// Boolean options and their defaults.
+const BOOLEAN_PLUGIN_OPTIONS = {
+  noInterruptOnUserMessage: false,
+  noContinueWhileChildrenActive: false,
+  persistState: true,
+  registerCommand: true,
+  registerTools: true,
+  registerAgents: true,
+  sessionTitleStatus: false,
+  allowGoalExecutionFromPlan: false,
+  completionAudit: false,
+  lifecycleMessages: true,
+  auditMessages: true,
+}
+const TEXT_PLUGIN_OPTIONS = ["stateFilePath", "ledgerFilePath", "commandName"]
+const FUNCTION_PLUGIN_OPTIONS = ["auditor", "lifecycleMessenger", "auditMessenger"]
+// `cwd` and `env` are internal; the agent names are validated when the agents
+// are registered, and a bad auditorOptions.failurePolicy is refused there.
+const OTHER_PLUGIN_OPTIONS = ["goalAgentName", "verifierAgentName", "auditorOptions", "cwd", "env"]
+
+// The options as they will be used, and one sentence per option that is
+// unknown or whose value was not usable. Unset (undefined or null) is fine.
+function checkPluginOptions(given) {
+  const options = { ...given }
+  const problems = []
+  const describe = (value) => {
+    let text
+    try {
+      text = typeof value === "function" ? "a function" : JSON.stringify(value) ?? String(value)
+    } catch {
+      text = typeof value
+    }
+    return summarizeText(text, 80)
+  }
+  const reject = (name, used) => problems.push(`${name}: ${describe(given[name])} is not valid, using ${used}`)
+
+  const numbers = {
+    ...normalizeOptions(options),
+    ledgerMaxBytes: toPositiveInteger(options.ledgerMaxBytes, DEFAULT_LEDGER_MAX_BYTES),
+    ledgerRetentionFiles: Number.isSafeInteger(options.ledgerRetentionFiles) && options.ledgerRetentionFiles >= 0
+      ? Math.min(options.ledgerRetentionFiles, 10)
+      : DEFAULT_LEDGER_RETENTION_FILES,
+  }
+  for (const [name, value] of Object.entries(options)) {
+    if (value === undefined || value === null) continue
+    if (Object.hasOwn(BOOLEAN_PLUGIN_OPTIONS, name)) {
+      if (typeof value === "boolean") continue
+      const word = typeof value === "string" ? value.trim().toLowerCase() : ""
+      if (word === "true" || word === "false") {
+        options[name] = word === "true"
+        problems.push(`${name}: ${describe(value)} is text, read as ${word} (write it without quotes)`)
+        continue
+      }
+      // Never switch an audit off because its value was written oddly.
+      options[name] = name === "completionAudit" ? Boolean(value) : BOOLEAN_PLUGIN_OPTIONS[name]
+      reject(name, options[name])
+    } else if (Object.hasOwn(numbers, name)) {
+      if (Number(value) !== numbers[name]) reject(name, numbers[name])
+    } else if (name === "agentGoalAuthority") {
+      if (value === "full" || value === "status") continue
+      options[name] = "status"
+      reject(name, '"status", the stricter setting')
+    } else if (name === "sdkShape") {
+      if (value !== "legacy" && value !== "flat") reject(name, '"legacy"')
+    } else if (name === "restrictedAgents") {
+      if (!Array.isArray(value)) reject(name, describe(DEFAULT_RESTRICTED_AGENTS))
+    } else if (TEXT_PLUGIN_OPTIONS.includes(name)) {
+      if (typeof value !== "string" || !value.trim()) reject(name, "the default")
+    } else if (FUNCTION_PLUGIN_OPTIONS.includes(name)) {
+      if (typeof value !== "function") reject(name, "the default")
+    } else if (!OTHER_PLUGIN_OPTIONS.includes(name)) {
+      problems.push(`${summarizeText(name, 80)}: unknown option, ignored`)
+    }
+  }
+  return { options, problems }
+}
+
+async function createGoalPlugin({ client, directory } = {}, givenOptions = {}) {
+  const { options: pluginOptions, problems: optionProblems } = checkPluginOptions(givenOptions)
+  if (optionProblems.length) {
+    logPluginWarning(client, `Check the goal plugin options. ${optionProblems.join("; ")}.`).catch(() => {})
+  }
   if (pluginOptions.completionAudit && pluginOptions.registerAgents === false) {
     throw new TypeError("completionAudit requires registerAgents to remain enabled")
   }
@@ -5691,6 +5861,11 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       const bareCommand = bareCommandFor(args)
       pruneGoalResults(defaultGoalOptions)
 
+      if (/^(?:help|--help|-h)$/i.test(args)) {
+        replaceCommandOutputText(output, formatCommandHelp(commandName))
+        return
+      }
+
       if (!args || bareCommand === "status") {
         const goal = goalStates.get(sessionID)
         const lastResult = lastGoalResults.get(sessionID)
@@ -5700,7 +5875,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
             ? formatStatus(goal, commandName, completionAuditLabel)
             : lastResult
               ? formatGoalResult(lastResult)
-              : `No active goal. Set one with \`/${commandName} <condition>\`.`,
+              : noFocusedGoalMessage(sessionID, commandName),
         )
         return
       }
@@ -5775,7 +5950,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       if (PAUSE_COMMANDS.has(bareCommand)) {
         const goal = goalStates.get(sessionID)
         if (!goal) {
-          replaceCommandOutputText(output, `No active goal. Set one with \`/${commandName} <condition>\`.`)
+          replaceCommandOutputText(output, noFocusedGoalMessage(sessionID, commandName))
           return
         }
         const alreadyPaused = goal.stopped && goal.stopReason === "paused"
@@ -5812,7 +5987,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
       if (bareCommand === "resume") {
         const goal = goalStates.get(sessionID)
         if (!goal) {
-          replaceCommandOutputText(output, `No active goal. Set one with \`/${commandName} <condition>\`.`)
+          replaceCommandOutputText(output, noFocusedGoalMessage(sessionID, commandName))
           return
         }
         // While a handoff report is being judged the goal only looks as if it runs.
@@ -5845,17 +6020,17 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         return
       }
 
-      if (args.toLowerCase() === "edit" || args.toLowerCase().startsWith("edit ")) {
+      if (isSubcommand(args, "edit")) {
         const goal = goalStates.get(sessionID)
         if (!goal) {
           replaceCommandOutputText(
             output,
-            `No active goal to edit. Set one with \`/${commandName} <condition>\`.`,
+            noFocusedGoalMessage(sessionID, commandName, "No active goal to edit."),
           )
           return
         }
         const editText = args.slice("edit".length).trim()
-        const newObjective = stripWrappingQuotes(editText)
+        const newObjective = unquoteWhole(editText)
         if (!newObjective) {
           replaceCommandOutputText(
             output,
@@ -5922,9 +6097,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         return
       }
 
-      const sequenceCommand = SEQUENCE_COMMANDS.find(
-        (command) => args.toLowerCase() === command || args.toLowerCase().startsWith(`${command} `),
-      )
+      const sequenceCommand = SEQUENCE_COMMANDS.find((command) => isSubcommand(args, command))
       if (sequenceCommand) {
         const rest = args.slice(sequenceCommand.length).trim()
         const sequenceFlags = goalFlagsIn(rest)
@@ -5935,10 +6108,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
           )
           return
         }
-        const objectives = rest
-          .split(/\n|;/)
-          .map((part) => stripWrappingQuotes(part.trim()))
-          .filter(Boolean)
+        const objectives = splitObjectives(rest)
         if (!objectives.length) {
           replaceCommandOutputText(
             output,
@@ -6015,7 +6185,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         return
       }
 
-      if (args.toLowerCase() === "focus" || args.toLowerCase().startsWith("focus ")) {
+      if (isSubcommand(args, "focus")) {
         const ref = args.slice("focus".length).trim()
         const goals = listSessionGoals(sessionID)
         if (!goals.length) {
@@ -6091,7 +6261,7 @@ async function createGoalPlugin({ client, directory } = {}, pluginOptions = {}) 
         return
       }
 
-      const isAdd = args.toLowerCase() === "add" || args.toLowerCase().startsWith("add ")
+      const isAdd = isSubcommand(args, "add")
       const createArgs = isAdd ? args.slice("add".length).trim() : args
 
       const parsed = parseGoalArguments(createArgs, defaultGoalOptions)
