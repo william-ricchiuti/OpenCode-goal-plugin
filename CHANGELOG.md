@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.11.5 — 2026-12-25
+
 - Stop pausing goals that are using tools. The no-tool-call and no-progress checks looked only at the last assistant message, but OpenCode writes one message per model step and a turn normally ends on a text-only step, so with default settings a goal that edited files and ran tests every turn could pause after two auto-continues with `no tool calls`. Both checks now look at every assistant message since the message that started the turn. Goals that only talk still pause.
 - On OpenCode 2, a turn that the host ends itself (shutdown, a replaced turn, inactivity) pauses the goal with `session interrupted` instead of `user interrupted`.
 - Deliver the goal reminder in the system prompt on OpenCode 1. The plugin replaced the `system` array that `experimental.chat.system.transform` receives, and OpenCode 1 keeps its own reference to that array, so neither the active-goal block nor the "this goal is paused" block ever reached the model there. The array is now edited in place. The prompts for session titles and compaction summaries, which run through the same hook, are left alone. The docs blamed this on OpenCode 1.17.15 and 1.18.10 not calling the hook; they do call it. OpenCode 2 was not affected.
