@@ -142,7 +142,7 @@ Built-in plugins load before user plugins, and the command registry keeps the la
 
 With default options, the built-in's TUI and Desktop goal indicators stay empty, because they read the built-in's own state. Their Pause, Resume and Clear actions send `/goal pause` and so on, which this plugin then handles. If you keep both by renaming the plugin's command, use one or the other in a given session: running both loops in one session was not tested.
 
-### Hook mapping
+### Running the live acceptance test
 
 The isolated live acceptance command requires a pinned host runtime installed outside your real OpenCode config:
 
@@ -153,6 +153,8 @@ OPENCODE_V2_RUNTIME_DIR=/tmp/goal-v2-runtime GOAL_V2_FOREIGN_VERIFIER=1 npm run 
 ```
 
 The script uses an isolated HOME/config/cache and a localhost deterministic provider. It tests Plan add/sequence, Code Mode completion with the restricted verifier, and paused recovery after reload; the second mode tests rejection of a foreign verifier. `OPENCODE_V2_BINARY` can select a different binary explicitly. The positive child-retention result reflects the 2.0.16 plugin API limit described above. This optional live acceptance command is separate from the network-free behavior benchmark and does not run automatically in the release gate.
+
+### Hook mapping
 
 | OpenCode 1 | OpenCode 2 |
 | --- | --- |
@@ -235,25 +237,25 @@ entry:
 
 ```jsonc
 // OpenCode 1
-{ "plugin": ["opencode-goal-plugin@0.11.4"],
+{ "plugin": ["opencode-goal-plugin@0.11.5"],
   "command": { "goal": { "template": "$ARGUMENTS", "agent": "build" } } }
 
 // OpenCode 2 (the command entry is not needed and should be omitted)
-{ "plugins": ["opencode-goal-plugin@0.11.4"] }
+{ "plugins": ["opencode-goal-plugin@0.11.5"] }
 
 // OpenCode 2 with plugin options: repeat the exact package spec in object
 // form so the project entry — and its options — takes precedence over a
 // same-package entry in the user-level config (verified on 2.0.16; a
 // different spec, such as a local path, does not replace it).
 { "plugins": [
-  { "package": "opencode-goal-plugin@0.11.4", "options": { "sessionTitleStatus": true } }
+  { "package": "opencode-goal-plugin@0.11.5", "options": { "sessionTitleStatus": true } }
 ] }
 ```
 
 Plugins that *do* ship a TUI component are registered in a second file whose
 location differs between OpenCode lines, and those formats must not be mixed.
 That distinction does not apply here — including for the
-[status indicator](../README.md#status-indicator), which reaches the TUI through
+[status indicator](reference.md#session-title-status), which reaches the TUI through
 the session title rather than through a TUI plugin.
 
 ## Versioning

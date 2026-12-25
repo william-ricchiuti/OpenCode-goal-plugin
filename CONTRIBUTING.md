@@ -1,6 +1,6 @@
 # Contributing
 
-**This project is in maintenance mode.** OpenCode ships a built-in `/goal` as of v2.2.1, so this plugin accepts bug and security fixes only; feature requests and feature pull requests will be closed. If you depend on behavior the built-in command lacks, fork it: the code is MIT and no check below calls a model. `type:check`, `smoke:packed-host` and `smoke:packed-tools` install packages from npm, so they need a network connection; the rest run offline.
+**This project is in maintenance mode.** OpenCode ships a built-in `/goal` as of v2.2.1, so this plugin accepts bug and security fixes only; feature requests and feature pull requests will be closed. If you depend on behavior the built-in command lacks, fork it: the code is MIT and no check below calls a model. `type:check`, `smoke:packed-host` and `smoke:packed-tools` install packages from npm, so they need a network connection; the other checks below run offline. `npm run release:check` runs those checks and `npm audit`, so it needs a network connection too.
 
 ## Development
 
@@ -35,7 +35,7 @@ This plugin depends on OpenCode plugin hooks, including experimental hooks. When
 1. Check the current OpenCode plugin and command documentation.
 2. Run `npm run smoke`, `npm run smoke:packed-host`, `npm run smoke:packed-tools`, and `npm run type:check` to verify the source and installed-tarball contracts.
 3. Test against a real OpenCode install when possible.
-4. Update the README compatibility snapshot if the tested surface changes.
+4. Update `docs/compatibility.md`, and the tested models in `docs/reference.md`, if the tested surface changes.
 
 `npm run smoke` verifies the package export path and `/goal` command hook without invoking a model. The packed-host and packed-tool checks install the npm artifact in isolated consumer projects and verify the public hooks and clean-install default tool contracts. `npm run type:check` compiles installed-package consumers with NodeNext and Bundler resolution. `npm run benchmark:behavior` covers deterministic autonomy and token-efficiency scenarios. None replaces a real OpenCode smoke test after hook, SDK, or command behavior changes.
 
