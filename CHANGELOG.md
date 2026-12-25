@@ -22,6 +22,53 @@
 - Docs: credit the contributors by name; give the OpenCode 2 install command and options form; say that the token budget pauses a goal at 80%, that limits are checked between turns, and that subagent and verifier spending is not counted; add a short guide for moving to the built-in `/goal`; separate the upgrade advice for OpenCode 1 and 2; correct several smaller statements.
 - Tests: 18 new tests for promises that nothing checked before (limits saved before their prompt, crashing or ambiguous verifiers, ownership of a session across computers, and others). The mutation contract grows from 94 to 136 deliberate bugs, now including the turn, token and cost limits, and rejects a mutant that is not valid JavaScript; one of the old ones was not, so it proved nothing.
 - Give `/goal pause`, Esc and `/goal resume` the last word during a final handoff turn, also while the verifier is still judging it.
+- A goal now survives a failed "keep going" prompt. When OpenCode refuses it, or the transcript cannot be read, the plugin tries again after a growing delay and pauses only once `maxPromptFailures` is reached; before, one failure left the goal marked active with nothing driving it.
+- An ordered sequence now starts its next goal by itself after the previous one is finished with `[goal:complete]`, instead of waiting for you to send something.
+- A turn that ends while the plugin is still waiting out `minDelayMs` is no longer missed, so the goal keeps going.
+- On OpenCode 1, an automatic compaction no longer pauses the goal as if you had typed a message.
+- On OpenCode 1, a context overflow that OpenCode recovers from by itself no longer pauses the goal. One it cannot recover from still does.
+- Pressing Esc while OpenCode is waiting to retry a provider now pauses the goal until you resume it.
+- Dismissing a question the agent asked now pauses the goal, like rejecting a permission does.
+- Replacing or resuming a goal while a continuation is on its way no longer pauses the goal because the plugin took its own message for yours, and the command you just ran is no longer dropped.
+- Continuations use the agent of the command that started or resumed the work, so a goal set in Plan mode continues in Build after you resume it there. The model used for session titles and compaction is no longer picked up by mistake.
+- Tokens spent before a goal was set are no longer charged to it when OpenCode repeats an old message event.
+- After a restart, the next goal of a sequence waits for `/goal resume` like any other recovered goal. When the previous goal had finished just before the restart, the next one used to start running by itself.
+- Keep a saved goal and its budget when its file cannot be read for a moment (too many open files, permissions, disk errors). The plugin used to treat the healthy file as corrupt, set it aside and start over from zero or lose the goal. Goals are now unavailable in that session until the file can be read again. The same goes for the ledger.
+- Stop working on a goal when its files are deleted while it runs, for example by `git clean -fdx`. The deletion also removes the lock, so a second OpenCode could pick up the same session and both would drive it.
+- Bring back a goal whose entry in an otherwise valid state file is damaged. It was dropped without a trace; now a copy of the file is kept and the goal returns, paused and with fresh counters, from the ledger.
+- One bad entry in a shared state file from an older release no longer turns goals off for every session in the project. Only that entry is skipped.
+- Long goals in non-Latin scripts are now written to the recovery ledger. Entries over 16 KB were dropped silently; the limit is now 64 KB.
+- When a goal state file cannot be parsed, the log names the kind of error and its position and no longer quotes text from the file.
+- `git add -A` no longer picks up goal state. When the plugin creates the default `.opencode/goals` directory it puts a `.gitignore` in it. Directories that already exist and custom paths are left alone.
+- OpenCode 2: a goal no longer stops silently after its first turn is compacted. The plugin remembers which prompt each answer belongs to, even when the compaction has removed that prompt from the transcript.
+- OpenCode 2: a productive goal is no longer paused for "no tool calls" when a compaction in the middle of the turn hid the tools it had used.
+- OpenCode 2: a completion check or a cooldown in one session no longer holds up goals in other sessions of the project. Stop, errors and new messages now also reach a goal while its own completion check is running.
+- OpenCode 2: the session that checks a completed goal is now linked to the session it checks. Hosts that refuse the link still get the session without it.
+- OpenCode 2: `/goal` now passes on the agents (@) and skills mentioned in the command instead of dropping them.
+- OpenCode 2: a goal whose session is moved to another folder is now paused with that reason. Before, it looked active and never ran again.
+- OpenCode 2: with `noContinueWhileChildrenActive`, a goal now continues when the child it waits for fails, is interrupted or is deleted. Before, it waited forever.
+- Stop a subagent from starting its own unattended goal. A goal set with `goal_set` or `set_goal` in a subagent's session ran outside the limits, the `agentGoalAuthority` setting and the Plan hold of the main session. It is now refused with `agent_authority`, and so is a goal in a session that OpenCode fails to look up. Hosts without a session lookup behave as before.
+- Stop OpenCode from freezing on model output with long runs of blank lines or spaces. The checks for `[goal:complete]`, `[goal:blocked]` and `[goal:evidence]` could take seconds to minutes on such text. They accept the same markers as before.
+- Let the agent resume a goal at most twice after rejected completions. It could claim completion, be rejected, resume and claim again without end until the verifier gave in. After three rejections in a row, `goal_resume` and `goal_complete` are refused with `audit_retry_limit` until you run `/goal resume` or `/goal edit`.
+- Refuse an agent's `update_goal` objective change on a goal you stopped yourself.
+- Judge a goal by what was first asked for. When the agent has rewritten the objective with `update_goal`, the built-in verifier now sees both versions, is told that the agent made the change, and is told that the original decides. `/goal edit` sets a new original.
+- Keep objective, blocker and verifier-reason text out of the audit messages in OpenCode's log. The on-screen notice and a custom `auditMessenger` still get the full text.
+- Stop goal text from imitating the `assistant_final_message` and `goal_state` tags that the plugin's own prompts use.
+- `--success="several words"` (and `='...'`) is read as one value. Before, only the first word was used and the rest silently became part of the objective.
+- Flags typed on a phone work: curly quotes count as quotes, and a long dash right before a known flag name counts as `--`.
+- A new line or tab after `add`, `edit`, `focus` or `sequence` no longer turns the whole text into a new goal that replaces the current one.
+- `sequence` no longer splits at a `;` or new line inside quotes or a code fence.
+- Objectives keep their quotes, line breaks and spacing as typed. Quotes are removed only when one pair wraps the whole objective. Code fence marks are still removed when setting a goal.
+- When only background goals are left, `resume`, `pause` and `edit` say so and point to `/goal list` and `/goal focus <number>`.
+- `/goal help` (also `--help` and `-h`) lists the commands and flags. Before, it replaced the current goal with "help".
+- Plugin options that are misspelled or have an unusable value are named in one warning in OpenCode's log at startup, with the value used instead.
+- `"true"` and `"false"` written as text are read as true and false, so `persistState: "false"` no longer writes files.
+- An unrecognized `agentGoalAuthority` now means `"status"`, the stricter setting. Before, it gave agents full control.
+- Cost limits below $1 are shown in full: `--max-cost 0.004` reads `$0.004`, not `$0.00`.
+- An objective that is too long gets its own message instead of "Goal flags could not be parsed."
+- Session titles no longer end in half an emoji.
+- Docs: shorten the README to about 190 lines and move the details to a new reference page, `docs/reference.md`. The first screen now says that this plugin does not check completion by itself unless `completionAudit` is on, and that the built-in `/goal` of OpenCode 2.2.1 and later is stricter by default.
+- Docs: correct the demo config for OpenCode 1 (`"../src/goal-plugin.js"`; the `file:../` form was not accepted), the statement that a model may act during a Plan-mode hold (tool calls are blocked in that turn), and the tested-models table, which now names the plugin version behind each run. The declarations explain the OpenCode 2 config form, and what happens when `completionAudit` meets `registerAgents: false` or an existing agent with the verifier's name.
 
 ## 0.11.4 — 2026-10-30
 
