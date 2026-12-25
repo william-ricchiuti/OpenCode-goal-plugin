@@ -73,6 +73,7 @@ Keep the version number. OpenCode installs an entry without one once and then st
 | `/goal add <objective>` | Start another goal and put the current one in the background. |
 | `/goal list`, `/goal focus <number>` | See all goals; switch to one. Only the focused goal runs. |
 | `/goal sequence a; b; c` | Run goals one after another. |
+| `/goal help` | List the commands and flags. Changes nothing. |
 
 If you type a message while a goal is running, the goal pauses so that it does not talk over you. `/goal resume` hands control back.
 
@@ -156,7 +157,7 @@ A second agent in its own session then reads and searches the files before the g
 
 ## Where goals are saved
 
-Goals are saved in `.opencode/goals/` in the project, one folder per session. The files hold your goal text and the agent's notes, so add that folder to `.gitignore`. After a restart, a goal that was running comes back paused; `/goal resume` continues it. If the same session is open in two OpenCode processes, only the first can use goals. [How saving and locking work](docs/reference.md#saved-state).
+Goals are saved in `.opencode/goals/` in the project, one folder per session. The files hold your goal text and the agent's notes, so keep that folder out of git. When the plugin creates it, it adds a `.gitignore` inside. If the folder is from an older version, add it to your own `.gitignore`. After a restart, a goal that was running comes back paused; `/goal resume` continues it. If the same session is open in two OpenCode processes, only the first can use goals. [How saving and locking work](docs/reference.md#saved-state).
 
 ## If a goal stops
 
@@ -172,7 +173,7 @@ Before you post state files or logs in an issue, read them: they can contain you
 - **CI** runs the test suite on Node 18, 20, 22 and 24 on Linux, and the file and locking tests on macOS and Windows too.
 - **Runs against real OpenCode servers.** `npm run smoke:v2-host` ([setup](docs/compatibility.md#running-the-live-acceptance-test)) starts a real OpenCode 2 server with a scripted model, so it costs nothing. It tests the plugin, not how well a model works towards a goal. It was run on 2.0.16, 2.0.26 and 2.2.2. A longer run of about 2.5 hours, also with a scripted model, added failed writes and reloads in the middle of a goal ([#81](https://github.com/william-ricchiuti/OpenCode-goal-plugin/issues/81)).
 
-It relies on OpenCode plugin hooks marked experimental, so try it on your own OpenCode version before leaving it unattended. See [tested versions](docs/compatibility.md) and [tested models](docs/providers.md).
+It relies on OpenCode plugin hooks marked experimental, so try it on your own OpenCode version before leaving it unattended. See [tested versions](docs/compatibility.md) and [tested models](docs/reference.md#tested-models).
 
 To work on the code, see [CONTRIBUTING.md](CONTRIBUTING.md) and [loading a local checkout](docs/reference.md#loading-a-local-checkout).
 

@@ -24,15 +24,16 @@ Details behind the [README](../README.md). This page describes version 0.11.5. C
 
 Control words work in any case and with a filler word after them, so `/goal Resume` and `/goal pause now` do what they say. Anything longer is an objective: `/goal stop the memory leak` starts a goal.
 
-- **`/goal <objective>`** replaces the focused goal. An objective can be up to 4,000 characters.
+- **`/goal <objective>`** replaces the focused goal. An objective can be up to 4,000 characters. Its quotes and line breaks are kept; only one pair of quotes around the whole objective is removed.
 - **`/goal status`** (or plain `/goal`) shows a `State:` line: `active`, `blocked` (the agent named a concrete blocker) or `paused` (any other stop). A `Completion audit:` line says whether only the evidence text is checked or a verifier is on. For a finished goal it shows the accepted evidence and a `Verification:` line, for 7 days by default.
+- **`/goal help`** (also `--help` and `-h`) lists the commands and flags and changes nothing.
 - **`/goal history`** shows recent events (the last 20 are kept) and the latest checkpoint.
 - **`/goal edit <objective>`** keeps the turns, time and tokens already used and the history, and clears a pause or blocker. A goal that has already hit a limit pauses again at the next idle; use `/goal resume` for fresh limits. It takes no flags.
 - **`/goal resume`** continues the same objective with fresh limits after any stop.
 - **`/goal clear`** removes all live goals in the session and their saved status, and ends a sequence. The event log keeps the record that they were cleared.
 - **`/goal add <objective>`** keeps the current goal in the background and focuses the new one. It accepts the same flags as `/goal`.
 - **`/goal list`** shows live goals, numbered, and up to 10 finished ones. **`/goal focus <number>`** switches. Only the focused goal runs; the others are paused. The focus survives a restart.
-- **`/goal sequence a; b; c`** queues objectives separated by `;` or new lines, and starts the next as soon as the current one completes. It takes no flags, holds up to 100 goals (also the most live goals a session can have), and every goal in it uses the configured limits.
+- **`/goal sequence a; b; c`** queues objectives separated by `;` or new lines (not inside quotes or triple backticks), and starts the next as soon as the current one completes. It takes no flags, holds up to 100 goals (also the most live goals a session can have), and every goal in it uses the configured limits.
 
 While `status`, `history`, `list`, `pause` or `clear` is being reported, the plugin blocks every tool call, so that turn cannot do any work.
 
@@ -42,7 +43,7 @@ While `status`, `history`, `list`, `pause` or `clear` is being reported, the plu
 
 ## Goal flags
 
-Write `--flag value` or `--flag=value`. Quote text of more than one word. An unknown flag, a missing value, or a number that is not a positive whole number is refused with an error, and no goal is set. (`--max-cost` and `--budget` also accept decimals.)
+Write `--flag value` or `--flag=value`. Quote text of more than one word: `--success="tests pass"`. Curly quotes, and a long dash in place of `--`, work too. An unknown flag, a missing value, or a number that is not a positive whole number is refused with an error, and no goal is set. (`--max-cost` and `--budget` also accept decimals.)
 
 | Flag | Meaning |
 |---|---|
@@ -66,6 +67,8 @@ Text inside triple backticks is never read as flags. The backticks are removed:
 ````
 
 ## Options
+
+Unknown options and values the plugin cannot use are listed in one warning in OpenCode's log at startup. `"true"` and `"false"` written as text are read as true and false.
 
 OpenCode 2 takes options in an object:
 
@@ -117,7 +120,7 @@ About `noContinueWhileChildrenActive`: each wait is shown in `/goal status` and 
 | `commandName` | `"goal"` | The command word. A leading `/` is ignored. On OpenCode 1, declare the same word under `command` in your config; on OpenCode 2 nothing else is needed |
 | `registerCommand` | `true` | `false`: no slash command |
 | `registerTools` | `true` | `false`: no [agent tools](#agent-tools) |
-| `agentGoalAuthority` | `"full"` | `"status"`: the agent cannot replace, edit or clear a goal |
+| `agentGoalAuthority` | `"full"` | `"status"`: the agent cannot replace, edit or clear a goal. Any value other than `"full"` or `"status"` counts as `"status"` |
 | `registerAgents` | `true` | Add the `goal` and `goal-verify` agents. Existing agents with those names are left as they are, and your default agent is never changed |
 | `goalAgentName`, `verifierAgentName` | `"goal"`, `"goal-verify"` | Names for those agents. They must differ |
 | `restrictedAgents` | `["plan"]` | Agents under which a goal waits. Case does not matter. `[]` turns this off |
@@ -222,7 +225,7 @@ With `completionAudit: true`, a completion claim that passes the evidence check 
 - OpenCode 2.2.2 also lists its `skill` tool to the verifier, but the verifier's rules deny it.
 - Its session is deleted afterwards, except on OpenCode 2.0.16, which gives plugins no way to delete one.
 
-To use your own check, pass `auditor` in code. An error in it counts as a rejection.
+To use your own check, pass `auditor` in code. An error in it counts as a rejection. If the agent has rewritten the objective, `goal.originalObjective` holds the original (otherwise it is an empty string), and your function has to take it into account.
 
 ```js
 auditor: async ({ goal, sessionID, latestText }) => ({ approved: false, reason: "changelog missing" })
@@ -244,7 +247,10 @@ That is 11 tools on OpenCode 1 and 9 on OpenCode 2. They act on the same goals a
 
 - `goal_resume` keeps the limits already used. It is refused when a limit is reached (`limit_reached`), or when you stopped the goal with `/goal pause`, Esc or a rejected permission (`held_by_user`).
 - `goal_set` works only in a turn that your own message started, and cannot set limits above the ones you configured. In such a turn it can replace the goal, and the new one starts with fresh limits at the configured values, whatever flags the old goal had.
-- With `agentGoalAuthority: "status"`, it cannot replace, edit or clear a goal. It can still complete, block, pause or resume one, and start one when there is none. With the default, `"full"`, it can rewrite the objective, and a verifier then checks the new one.
+- `goal_set` is refused in a subagent's session, and when OpenCode cannot look up the session (`agent_authority`).
+- After three rejected completions in a row, the agent can neither resume the goal nor claim completion (`audit_retry_limit`) until you run `/goal resume` or `/goal edit`.
+- `update_goal` cannot change the objective of a goal that you stopped.
+- With `agentGoalAuthority: "status"`, it cannot replace, edit or clear a goal. It can still complete, block, pause or resume one, and start one when there is none. With the default, `"full"`, it can rewrite the objective. The built-in verifier then sees both versions and is told that the original decides, even if you asked the agent for the change in chat. Use `/goal edit` to change what the goal is. In a turn that you started, the agent can also replace the goal, and the new one starts a new count of rejections.
 
 ## Plan mode
 
@@ -268,7 +274,7 @@ That is the state, objective, continuations, time and context tokens. `▶` is r
 
 The plugin reports changes (created, paused, resumed, completed and so on, but not every continuation) in OpenCode's log and as a short pop-up, where OpenCode allows it. OpenCode 2 gives plugins no log, so warnings and errors go to the console there. Notices never call a model, and a failed one changes nothing.
 
-`lifecycleMessages` covers changes to a goal and `auditMessages` covers completion and blocker checks. If you turn off only `auditMessages`, a completion or blocker still gets one lifecycle notice. Audit notices say whether a verifier checked the work or only the evidence text was present. They do not turn the verifier on.
+`lifecycleMessages` covers changes to a goal and `auditMessages` covers completion and blocker checks. If you turn off only `auditMessages`, a completion or blocker still gets one lifecycle notice. Audit notices say whether a verifier checked the work or only the evidence text was present. They do not turn the verifier on. In OpenCode's log they leave out the objective, the blocker and the verifier's reason; the pop-up and `auditMessenger` get the full text.
 
 ## Saved state
 
@@ -282,13 +288,13 @@ The location is the first of these that is set: the `stateFilePath` option, the 
   state.json.lock.claims-v2/  which process owns the lock
 ```
 
-- **Access.** Folders and files are readable by your user only, where the system supports that. They are not encrypted and are not synced between machines.
-- **Recovery.** If `state.json` is missing or damaged, unfinished goals are rebuilt from the event log. A damaged file is kept as `state.json.corrupt.*`. Completed and blocked events are written to the log before the state file, so they survive a failed save. Recovered goals are always paused.
+- **Access.** Folders and files are readable by your user only, where the system supports that. They are not encrypted and are not synced between machines. When the plugin creates the default `.opencode/goals` folder, it puts a `.gitignore` in it. For a folder from an older version, or a custom path inside a repository, add one yourself.
+- **Recovery.** If `state.json` is missing or damaged, unfinished goals are rebuilt from the event log. A damaged file is kept as `state.json.corrupt.*`. Completed and blocked events are written to the log before the state file, so they survive a failed save. A single damaged goal in an otherwise valid file is rebuilt the same way, with fresh counters. A log entry can be up to 64 KB. Recovered goals are always paused, including the next goal of a sequence.
 - **Migration.** On first use in a project with no saved goals, the plugin moves goals from `~/.opencode-goal-plugin/state.json` and `${XDG_STATE_HOME:-~/.local/state}/opencode-goal-plugin/state.json`, and renames the old files to `.migrated…`. It does not do this if you set the location yourself.
 
 **One process per session.** If a second OpenCode process opens the same session, chat and other tools work there, but goal commands and tools answer that another process owns it (`session_owned_elsewhere`). When the first process exits, run the command again. To work in parallel, fork: `opencode --continue --fork` or `opencode --session <id> --fork`. A lock is never taken over just because it is old. On OpenCode 2, a reload in the same process hands the session over by itself, with the goal paused.
 
-**If storage does not work** (read-only project, full disk, `.opencode` is a symbolic link, or a file system without hard links or exact timestamps), goal commands answer `persistence_unavailable` and everything else keeps working. The log has the path and the error. Set `stateFilePath` to a folder you can write to, or set `persistState` to `false`.
+**If storage does not work** (read-only project, full disk, `.opencode` is a symbolic link, or a file system without hard links or exact timestamps), goal commands answer `persistence_unavailable` and everything else keeps working. The log has the path and the error. The same happens if a saved file exists but cannot be read: it is left alone, and the next goal command tries again. If you delete the goals folder while a goal runs, that goal stops until the next goal command. Set `stateFilePath` to a folder you can write to, or set `persistState` to `false`.
 
 **Lock format.** `state.json.lock` is a hard-linked file dated in the future (1 January 2038; older files dated 2100 are accepted), which stops older releases from taking the lock. A file within 30 seconds of its date, or past it, is refused. Current releases decide ownership from the claim files alone. Older, incomplete or changed layouts are refused, not rewritten. Run the same plugin version in every process that shares a session. More in the [compatibility policy](compatibility.md#supported-package-surface).
 

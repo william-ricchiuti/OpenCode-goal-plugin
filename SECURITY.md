@@ -23,7 +23,7 @@ Relevant security-sensitive areas include:
 - prompt-injection resistance for goal text
 - unexpected auto-continuation behavior
 - incorrect command or hook handling across OpenCode versions
-- leakage of goal text through logs or status output
+- leakage of goal text through logs or status output (audit and lifecycle messages leave goal text out of OpenCode's log; saved state and the event log contain it)
 - malformed persisted state causing stale or unexpected goal recovery
 
 ## Threat Model and Trust Boundaries
