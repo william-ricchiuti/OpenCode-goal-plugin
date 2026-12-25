@@ -329,6 +329,8 @@ function turnHasToolCall(messages) {
   for (const message of [...(messages || [])].reverse()) {
     const role = messageRole(message)
     if (role === "user" && isHostUserMessage(message)) continue
+    // OpenCode 2 hides everything before a compaction, tool calls included.
+    if (role === "compaction" && message.status === "completed") return true
     if (role === "user") return false
     if (role === "assistant" && !isCompactionAssistantMessage(message) && messageHasToolCall(message)) {
       return true

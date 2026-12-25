@@ -191,15 +191,18 @@ progress), `session.agent.selected`/`session.model.selected` →
    errors; the bridge does not pause a goal on them. Terminal provider errors
    arrive as `session.execution.failed` and pause as before.
 3. **Message parents.** V2 messages carry no `parentID`. It is derived from
-   transcript order for history reads and from the last admitted prompt for
-   live events, which is what control-command suppression correlates on.
+   transcript order for history reads (or, when a compaction has cut the prompt
+   out of the transcript, from the parent recorded when the step started) and
+   from the last admitted prompt for live events, which is what control-command suppression correlates on.
 4. **No `client.app.log`.** V2's plugin context has no structured log API, so
    advisory warnings and errors use the same console fallback V1 already uses
    when `app.log` is unavailable; debug-level diagnostics stay silent.
-5. **Completion-audit children.** The bridge does not pass `parentID` to
-   V2 `session.create`, although 2.0.26 and 2.2.2 accept it, so the host does
-   not link audit children to their parent session. The bridge records `parentSessionID` in the child's session metadata
-   and echoes it back to satisfy the auditor's integrity check. The 2.0.16
+5. **Completion-audit children.** The bridge passes `parentID` to V2
+   `session.create`, which 2.0.26 and later accept, so audit children are linked
+   to their parent session. For hosts that ignore the field it also records
+   `parentSessionID` in the child's session metadata and echoes it back to
+   satisfy the auditor's integrity check; a host that rejects the field is asked
+   once more without it. The 2.0.16
    plugin context has no session-delete operation, so audit children are kept
    there; 2.0.26 and later expose `session.remove`, and the children are
    deleted after the verdict (V1 deleted them when `client.session.delete` existed).
