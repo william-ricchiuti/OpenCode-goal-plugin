@@ -1092,7 +1092,7 @@ const mutants = [
   {
     name: "a phone dash before a flag name is read as a flag",
     file: "src/goal-plugin.js",
-    from: "value: match[1] ?? restoreTypedDashes(match[0]),",
+    from: "value: match[1] ?? restoreTypedDashes(match[0], args.slice(match.index + match[0].length)),",
     to: "value: match[1] ?? match[0],",
     test: "test/typed-input.test.js",
   },
@@ -1112,9 +1112,9 @@ const mutants = [
   },
   {
     name: "an oddly written completionAudit does not turn the verifier off",
-    file: "src/goal-plugin.js",
-    from: "options[name] = name === \"completionAudit\" ? Boolean(value) : BOOLEAN_PLUGIN_OPTIONS[name]",
-    to: "options[name] = BOOLEAN_PLUGIN_OPTIONS[name]",
+    file: "src/boolean-options.js",
+    from: "value: name === \"completionAudit\" ? Boolean(given) : BOOLEAN_PLUGIN_OPTIONS[name]",
+    to: "value: BOOLEAN_PLUGIN_OPTIONS[name]",
     test: "test/contract-gaps.test.js",
   },
   {
@@ -1141,8 +1141,8 @@ const mutants = [
   {
     name: "one malformed goal is rebuilt from the ledger",
     file: "src/goal-plugin.js",
-    from: "if ((await applyParsedStateFile(state.raw, client, sessionID)) === \"partial\") {",
-    to: "if ((await applyParsedStateFile(state.raw, client, sessionID)) === \"invalid\") {",
+    from: "const partial = (await applyParsedStateFile(state.raw, client, sessionID)) === \"partial\"",
+    to: "const partial = (await applyParsedStateFile(state.raw, client, sessionID)) === \"invalid\"",
     test: "test/recovery.test.js",
   },
   {

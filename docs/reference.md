@@ -250,7 +250,7 @@ That is 11 tools on OpenCode 1 and 9 on OpenCode 2. They act on the same goals a
 **What the agent cannot do:**
 
 - `goal_resume` keeps the limits already used. It is refused when a limit is reached (`limit_reached`), or when you stopped the goal with `/goal pause`, Esc, a rejected permission or a dismissed question (`held_by_user`).
-- `goal_set` works only in a turn that your own message started, and cannot set limits above the ones you configured. In such a turn it can replace the goal, and the new one starts with fresh limits at the configured values, whatever flags the old goal had.
+- `goal_set` works only in a turn that your own message started, and cannot set limits above the ones you configured. It is refused for a goal that you stopped (`held_by_user`) or whose completion was rejected three times in a row (`audit_retry_limit`), and so is `clear_goal`; type `/goal <objective>` or `/goal clear` yourself. Otherwise it can replace the goal in such a turn, and the new one starts with fresh limits at the configured values, whatever flags the old goal had.
 - `goal_set` is refused in a subagent's session (`agent_authority`), because a goal there would run outside the limits of the main session. It is also refused when the plugin asks OpenCode whether the session is a subagent's and gets no answer.
 - After three rejected completions in a row, the agent can neither resume the goal nor claim completion (`audit_retry_limit`) until you run `/goal resume` or `/goal edit`. The count is saved, so a restart does not clear it.
 - `update_goal` cannot change the objective of a goal that you stopped.
