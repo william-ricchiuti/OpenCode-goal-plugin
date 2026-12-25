@@ -28,15 +28,15 @@ agent verifies the suite passes and reports evidence-backed completion.
 2. Launch OpenCode in this directory.
 
    On **OpenCode 1**, `demo/opencode.json` already points the plugin at the
-   source file (`file:../src/goal-plugin.js`) and registers the `goal`
+   source file (`../src/goal-plugin.js`) and registers the `goal`
    command, so no install step is needed:
 
    ```sh
    opencode
    ```
 
-   On **OpenCode 2**, that `file:` entry is ignored with a
-   `failed to load plugin … ENOTDIR: not a directory` warning in the log,
+   On **OpenCode 2**, an entry that points at a single file is not loaded.
+   It leaves only a warning in the log,
    and on 2.2.1 and later OpenCode's built-in `/goal` would answer instead
    of this plugin.
    Create `demo/.opencode/plugins/goal.js` first, containing one line:
@@ -89,7 +89,7 @@ agent verifies the suite passes and reports evidence-backed completion.
   in the session.
 - **Hook output display varies by OpenCode version and provider** — the
   plugin's own status text may or may not render directly in the TUI (see
-  the [compatibility table](../README.md#compatibility-snapshot)). Either
+  the [known limitations](../docs/reference.md#known-limitations)). Either
   way, the goal's state (limits, turn count, completion) is tracked
   correctly; you can always verify it directly by inspecting the
   persisted state under `.opencode/goals/state.json.sessions/` in this
@@ -97,10 +97,16 @@ agent verifies the suite passes and reports evidence-backed completion.
 
 ## Resetting the demo
 
-To run the demo again from a clean slate:
+To run the demo again, first clear the goal in OpenCode:
+
+```
+/goal clear
+```
+
+Then quit OpenCode and, in this directory, restore the bug and delete the saved
+goals:
 
 ```sh
 git checkout -- src/math.js
-/goal clear
 rm -rf .opencode/goals
 ```
