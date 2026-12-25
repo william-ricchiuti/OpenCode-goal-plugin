@@ -9341,7 +9341,7 @@ test("a persisted resume state wins over an older blocked ledger entry", async (
   }
 })
 
-test("ledger-only ordered completion promotes the queued successor during restart recovery", async () => {
+test("ledger-only ordered completion focuses the queued successor, paused, during restart recovery", async () => {
   const dir = await mkdtemp(join(tmpdir(), "goal-plugin-ordered-ledger-xcheck-"))
   const stateFilePath = join(dir, "state.json")
   const ledgerFilePath = sessionLedgerPath(stateFilePath, "ordered-ledger-restart")
@@ -9378,7 +9378,8 @@ test("ledger-only ordered completion promotes the queued successor during restar
     const recovered = currentGoal("ordered-ledger-restart")
     assert.ok(recovered)
     assert.equal(recovered.condition, "second")
-    assert.equal(recovered.stopped, false)
+    assert.equal(recovered.stopped, true)
+    assert.equal(recovered.stopReason, "recovered after restart")
     assert.equal(listSessionGoals("ordered-ledger-restart").length, 1)
   } finally {
     await first?.dispose()

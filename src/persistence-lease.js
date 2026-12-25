@@ -571,6 +571,12 @@ function createLease(
     lockPath,
     claimDirectoryPath,
     owner,
+    /** Whether this claim is still on disk. Rejects when that cannot be read. */
+    async isHeld() {
+      if (released) return false
+      const claim = await readOwnerRecord(claimPath)
+      return claim.status === "valid" && claim.owner.token === owner.token
+    },
     async release() {
       if (released || releasing) return false
       releasing = true

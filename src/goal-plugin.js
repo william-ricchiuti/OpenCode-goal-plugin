@@ -65,7 +65,8 @@ const MAX_PENDING_COMMAND_TURNS_PER_SESSION = 8
 const COMMAND_TURN_TTL_MS = 5 * 60 * 1000
 const DEFAULT_LEDGER_MAX_BYTES = 2 * 1024 * 1024
 const DEFAULT_LEDGER_RETENTION_FILES = 3
-const MAX_LEDGER_LINE_BYTES = 16 * 1024
+// A goal at every length limit in a three-byte script still fits on one line.
+const MAX_LEDGER_LINE_BYTES = 64 * 1024
 const MIGRATION_LEASE_RETRIES = 200
 const MIGRATION_LEASE_DELAY_MS = 25
 const PASSIVE_SESSION_RETRY_MS = 250
@@ -878,7 +879,7 @@ async function readLedgerEntries(
       }
     } catch (error) {
       if (error?.code === "ENOENT") continue
-      continue
+      throw error
     }
     for (const line of raw.split("\n")) {
       if (Buffer.byteLength(line) > MAX_LEDGER_LINE_BYTES) continue
@@ -1701,6 +1702,7 @@ function normalizePersistenceOptions(options = {}, { env = process.env, cwd } = 
 }
 
 const PERSISTENCE_PATH_UNSAFE = "ERR_GOAL_PERSISTENCE_PATH_UNSAFE"
+const PERSISTENCE_LEASE_LOST = "ERR_GOAL_PERSISTENCE_LEASE_LOST"
 
 function unsafePersistencePathError(message) {
   return Object.assign(new Error(message), { code: PERSISTENCE_PATH_UNSAFE })
@@ -1726,6 +1728,19 @@ async function assertSafeProjectPersistencePath({ stateFilePath, projectRoot, en
       if (error?.code === "ENOENT") break
       throw error
     }
+  }
+}
+
+// Keep goal state out of `git add -A`: the default directory sits inside the
+// project, so it gets its own ignore file when the plugin creates it.
+async function ignoreNewDefaultStateDirectory({ stateFilePath, enforceProjectBoundary }) {
+  if (!enforceProjectBoundary) return
+  const directory = dirname(stateFilePath)
+  try {
+    if (!(await fs.mkdir(directory, { recursive: true, mode: 0o700 }))) return
+    await fs.writeFile(join(directory, ".gitignore"), "*\n", { flag: "wx" })
+  } catch {
+    // Cosmetic. If the directory cannot be made, taking the lease reports why.
   }
 }
 
@@ -1949,7 +1964,8 @@ function deserializeGoal(goal) {
 }
 
 // Parse one state-file body and apply it to runtime state. Returns "loaded" on
-// success or "invalid" when the version/shape is unsupported. Throws on
+// success, "partial" when it had to leave entries out, or "invalid" when the
+// version/shape is unsupported. Throws on
 // JSON.parse failure (handled by the caller).
 async function applyParsedStateFile(raw, client, onlySessionID = null) {
   const parsed = JSON.parse(raw)
@@ -1971,7 +1987,7 @@ async function applyParsedStateFile(raw, client, onlySessionID = null) {
   const loadedGoalCounts = new Map()
   for (const rawGoal of parsed.goals.slice(0, MAX_PERSISTED_ENTRIES)) {
     const normalizedGoal = normalizePersistedGoal(rawGoal)
-    if (onlySessionID && normalizedGoal?.sessionID !== onlySessionID) continue
+    if (onlySessionID && normalizedGoal && normalizedGoal.sessionID !== onlySessionID) continue
     const sessionCount = normalizedGoal
       ? loadedGoalCounts.get(normalizedGoal.sessionID) || 0
       : 0
@@ -1987,7 +2003,7 @@ async function applyParsedStateFile(raw, client, onlySessionID = null) {
   let skippedResults = 0
   for (const rawResult of parsed.results.slice(-MAX_PERSISTED_ENTRIES)) {
     const normalizedResult = normalizePersistedResult(rawResult)
-    if (onlySessionID && normalizedResult?.sessionID !== onlySessionID) continue
+    if (onlySessionID && normalizedResult && normalizedResult.sessionID !== onlySessionID) continue
     if (normalizedResult) {
       loadedResults.push(normalizedResult)
     } else {
@@ -2053,7 +2069,41 @@ async function applyParsedStateFile(raw, client, onlySessionID = null) {
     }
   }
 
-  return "loaded"
+  return skippedGoals > 0 || skippedResults > 0 ? "partial" : "loaded"
+}
+
+// The state file loaded, but without some of its entries. Bring back the live
+// goals that only the ledger still knows, paused, in their original order.
+async function restoreMissingGoalsFromLedger(persistenceOptions, client, sessionID, raw) {
+  const entries = (await readLedgerEntries(persistenceOptions.ledgerFilePath, {
+    maxBytes: persistenceOptions.ledgerMaxBytes,
+    retentionFiles: persistenceOptions.ledgerRetentionFiles,
+  })).filter((entry) => entry.sessionID === sessionID)
+  const restored = []
+  for (const stub of reconstructGoalsFromLedger(entries)) {
+    const goal = normalizePersistedGoal(stub)
+    const known = sessionGoals.get(sessionID)
+    if (!goal || known?.has(goal.goalId) || (known?.size || 0) >= MAX_LIVE_GOALS_PER_SESSION) continue
+    const hydrated = deserializeGoal(goal)
+    registerSessionGoal(hydrated)
+    if (stub.ordered) sessionOrdered.add(sessionID)
+    restored.push(hydrated)
+  }
+  if (!restored.length) return
+
+  const order = [...new Set(entries.map((entry) => entry.goalId))]
+  const goals = sessionGoals.get(sessionID)
+  const sorted = [...goals].sort(([a], [b]) => order.indexOf(a) - order.indexOf(b))
+  goals.clear()
+  for (const [goalId, goal] of sorted) goals.set(goalId, goal)
+
+  const focusedID = goalStates.get(sessionID)?.goalId
+  const focusWasSaved = JSON.parse(raw).goals.some((goal) => goal?.focused === true && goal.goalId === focusedID)
+  if (!focusedID || !focusWasSaved) focusGoal(sessionID, restored[0])
+  await logPluginError(
+    client,
+    `Restored ${restored.length} goal(s) from the lifecycle ledger that the saved state file no longer held in a usable form.`,
+  )
 }
 
 // After applyParsedStateFile loads goals into goalStates, check the ledger for
@@ -2144,7 +2194,13 @@ async function reconcileLoadedStateWithLedger(persistenceOptions, client, onlySe
       blocked += 1
     }
     if (!goalStates.has(sessionID) && sessionOrdered.has(sessionID) && goals.size > 0) {
-      promoteNextOrderedGoal(sessionID)
+      const next = promoteNextOrderedGoal(sessionID)
+      // A restart never starts unattended work by itself.
+      next.stopped = true
+      pauseGoalClock(next)
+      next.stopReason = "recovered after restart"
+      next.lastStatus = "The previous goal in the sequence finished before the restart. Resume this one when ready."
+      pushHistory(next, "recovered", "Next ordered goal after plugin restart; auto-continue remains paused until you resume.")
     }
   }
   if (removed > 0) {
@@ -2201,8 +2257,9 @@ async function readPersistedStateFile(path, client) {
     raw = await fs.readFile(path, "utf8")
   } catch (error) {
     if (error?.code === "ENOENT") return { status: "missing" }
-    await logPluginError(client, "Failed to load persisted goal state", error)
-    return { status: "invalid" }
+    // An unreadable file is not a corrupt one: leave it alone and let the
+    // session go passive until it can be read.
+    throw error
   }
 
   try {
@@ -2212,7 +2269,13 @@ async function readPersistedStateFile(path, client) {
       return { status: "invalid" }
     }
   } catch (error) {
-    await logPluginError(client, "Failed to parse persisted goal state", error)
+    // The parser quotes the file in its message; keep that text out of the log.
+    const position = /\bposition (\d+)/.exec(error?.message || "")?.[1]
+    await logPluginError(
+      client,
+      "Failed to parse persisted goal state",
+      `${error?.name || "SyntaxError"}${position ? ` at position ${position}` : ""}`,
+    )
     return { status: "invalid" }
   }
   return { status: "loaded", raw }
@@ -2323,11 +2386,17 @@ async function migrateLegacyState(persistenceOptions, client) {
       if (state.status === "missing" && ledgerEntries.length === 0) return
 
       const parsedState = state.status === "loaded" ? JSON.parse(state.raw) : null
-      const sessionIDs = new Set(ledgerEntries.map((entry) => entry?.sessionID).filter(Boolean))
-      for (const rawGoal of parsedState?.goals || []) if (rawGoal?.sessionID) sessionIDs.add(rawGoal.sessionID)
-      for (const rawResult of parsedState?.results || []) if (rawResult?.sessionID) sessionIDs.add(rawResult.sessionID)
-      for (const rawArchive of parsedState?.archives || []) if (rawArchive?.sessionID) sessionIDs.add(rawArchive.sessionID)
-      for (const orderedSession of parsedState?.orderedSessions || []) if (orderedSession) sessionIDs.add(orderedSession)
+      // This file serves every session, so one bad value may cost only itself.
+      for (const field of ["archives", "orderedSessions"]) {
+        if (parsedState && !Array.isArray(parsedState[field])) parsedState[field] = []
+      }
+      const sessionIDs = new Set(
+        [
+          ...[ledgerEntries, parsedState?.goals, parsedState?.results, parsedState?.archives]
+            .flatMap((entries) => (entries || []).map((entry) => entry?.sessionID)),
+          ...(parsedState?.orderedSessions || []),
+        ].filter((sessionID) => typeof sessionID === "string" && sessionID.trim()),
+      )
 
       for (const sessionID of [...sessionIDs].sort()) {
         const targetPaths = sessionPathsFor(persistenceOptions, sessionID)
@@ -2386,7 +2455,16 @@ async function migrateLegacyState(persistenceOptions, client) {
 async function loadPersistedSessionState(persistence, client, sessionID) {
   const state = await readPersistedStateFile(persistence.stateFilePath, client)
   if (state.status === "loaded") {
-    await applyParsedStateFile(state.raw, client, sessionID)
+    if ((await applyParsedStateFile(state.raw, client, sessionID)) === "partial") {
+      const copyPath = `${persistence.stateFilePath}.corrupt.${Date.now()}.${randomUUID()}`
+      try {
+        await fs.copyFile(persistence.stateFilePath, copyPath)
+        await logPluginError(client, `Kept a copy of the partly invalid goal state at ${copyPath}.`)
+      } catch (error) {
+        await logPluginError(client, "Could not copy the partly invalid goal state", error)
+      }
+      await restoreMissingGoalsFromLedger(persistence, client, sessionID, state.raw)
+    }
     const reconciliation = await reconcileLoadedStateWithLedger(persistence, client, sessionID)
     return reconciliation.blocked > 0 ? "reconciled-blocked" : "loaded"
   }
@@ -4109,6 +4187,12 @@ function sessionOwnedElsewhereMessage(
       `then retry ${retryTarget}.`
     )
   }
+  if (cause === PERSISTENCE_LEASE_LOST) {
+    return (
+      "Goal work stopped because this session's goal files were deleted while the goal was running, and another OpenCode process could now own the session. " +
+      `Ordinary chat remains available. Run ${retryTarget} to see whether a goal is still saved.`
+    )
+  }
   if (reason === "storage") {
     // The cause is an error code, never a path: this text can reach the model.
     const problem = cause === PERSISTENCE_PATH_UNSAFE
@@ -4977,6 +5061,7 @@ async function createGoalPlugin({ client, directory } = {}, givenOptions = {}) {
         ...persistenceOptions,
         stateFilePath: paths.stateFilePath,
       })
+      await ignoreNewDefaultStateDirectory(persistenceOptions)
       const lease = await acquirePersistenceLease(paths.stateFilePath)
       const releaseDisposedSession = async () => {
         runtime.sessionPersistence.delete(sessionID)
@@ -5024,12 +5109,6 @@ async function createGoalPlugin({ client, directory } = {}, givenOptions = {}) {
             reason: recoveredGoal.blockedReason,
             expectedState: "blocked",
             expectedStopReason: "blocked",
-          })
-        } else if (recoveredGoal?.lastStatus === "Promoted as the next ordered goal.") {
-          announceLifecycle(sessionID, "Goal state recovered; the next ordered goal is active.", {
-            goal: recoveredGoal,
-            transition: "recovered-promoted",
-            expectedState: "active",
           })
         }
         if (runtime.disposed) return releaseDisposedSession()
@@ -5555,6 +5634,22 @@ async function createGoalPlugin({ client, directory } = {}, givenOptions = {}) {
       goal.executionContext = findLatestExecutionContext(messages)
     }
     const sourceAssistantMessageID = refreshed.latestAssistantID || "<no-assistant>"
+    // Deleting the goals folder under a running process removes its lease too,
+    // and the next save would recreate only the state. Keep this await ahead of
+    // the duplicate check below, which must stay atomic with the new claim.
+    const persistence = runtime.sessionPersistence.get(sessionID)
+    if (persistence && !(await persistence.lease.isHeld().catch(() => true))) {
+      if (runtime.sessionPersistence.get(sessionID) === persistence) {
+        runtime.sessionPersistence.delete(sessionID)
+        await persistence.lease.release().catch(() => false)
+        announceLifecycle(sessionID, `Goal stopped — its saved files were deleted. Run /${commandName} status.`)
+        await enterPassiveSession(
+          sessionID,
+          Object.assign(new Error("the persistence lease of this session was deleted"), { code: PERSISTENCE_LEASE_LOST }),
+        )
+      }
+      return null
+    }
     if (
       goal.continuationClaim?.runId === runID &&
       goal.continuationClaim?.compactionEpoch === compactionEpoch &&
