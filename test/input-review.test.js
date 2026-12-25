@@ -119,11 +119,11 @@ test("a session lookup that fails once or never answers does not refuse or hang 
 
   const silent = await createStepHost({ client: { get: () => new Promise(() => {}) } })
   await silent.user("hello")
-  t.mock.timers.enable({ apis: ["setTimeout"] })
-  const pending = silent.tool("goal_set", { objective: "a" })
-  await new Promise((resolve) => setImmediate(resolve))
-  t.mock.timers.tick(5000)
-  assert.match((await pending).message, /the host did not answer/)
-  t.mock.timers.reset()
+  // Mocked by hand: `mock.timers` takes other arguments on Node 18.
+  const realSetTimeout = globalThis.setTimeout
+  const timeout = t.mock.method(globalThis, "setTimeout", (run, ms, ...args) =>
+    realSetTimeout(run, ms === 5000 ? 0 : ms, ...args))
+  assert.match((await silent.tool("goal_set", { objective: "a" })).message, /the host did not answer/)
+  timeout.mock.restore()
   await silent.dispose()
 })

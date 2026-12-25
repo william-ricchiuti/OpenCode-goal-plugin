@@ -183,6 +183,6 @@ test("a session title never ends in half an emoji", () => {
     const title = buildSessionTitle({
       condition: `${"x".repeat(lead)}😀😀😀`, turnCount: 0, totalTokens: 0, startedAt: 0, options: normalizeOptions(),
     })
-    assert.ok(title.isWellFormed(), title)
+    assert.doesNotMatch(title, /\p{Surrogate}/u) // isWellFormed() needs Node 20
   }
 })

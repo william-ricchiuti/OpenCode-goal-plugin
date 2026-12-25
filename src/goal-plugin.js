@@ -2707,7 +2707,7 @@ async function logPluginDebug(client, message, error) {
 function parseGoalArguments(args, defaults) {
   const parts = Array.from(
     args.matchAll(
-      /```([\s\S]*?)```|(?:--|[–—])[a-zA-Z-]+=(?:"[^"]*"|'[^']*'|[“”„][^“”„]*[“”])(?![\p{L}\p{N}])|"[^"]*"|'[^']*'|[“”„][^“”„]*[“”]|\S+/gu,
+      /```([\s\S]*?)```|(?:--|[–—])[a-zA-Z-]{1,40}=(?:"[^"]*"|'[^']*'|[“”„][^“”„]*[“”])(?![\p{L}\p{N}])|"[^"]*"|'[^']*'|[“”„][^“”„]*[“”]|\S+/gu,
     ),
     (match) => ({
       value: match[1] ?? restoreTypedDashes(match[0], args.slice(match.index + match[0].length)),
