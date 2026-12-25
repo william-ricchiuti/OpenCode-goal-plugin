@@ -19,6 +19,7 @@ import { dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from
 import { z } from "zod"
 import { createOpenCodeSessionApi } from "./opencode-session-api.js"
 import { VERIFIER_INTEGRITY_ERROR_CODE, createV2Setup } from "./v2-bridge.js"
+import { BOOLEAN_PLUGIN_OPTIONS, readBooleanOption } from "./boolean-options.js"
 import { applyNativeGoalConfig } from "./native-agent-config.js"
 import { MAX_COMPLETION_EVIDENCE_LENGTH, serializeCompletionClaim } from "./completion-claim.js"
 import { goalToolFailure, goalToolSuccess, serializeGoalToolResult } from "./goal-tool-result.js"
@@ -49,6 +50,8 @@ const MAX_STALLED_COMPACTIONS = 2
 // Marks a plugin-synthesized parent wake so the receiving pass knows it is
 // re-examining an assistant turn that has already been scored.
 const CHILD_WAKE_EVENT_FLAG = Symbol.for("opencode-goal-plugin.childWake")
+// Marks the second look a handler takes after an idle arrived while it was busy.
+const MISSED_IDLE_EVENT_FLAG = Symbol.for("opencode-goal-plugin.missedIdle")
 const MAX_CHECKPOINTS = 5
 const CHECKPOINT_CHAR_LIMIT = 280
 const MAX_GOAL_OBJECTIVE_LENGTH = 4000
@@ -280,10 +283,19 @@ function isSubcommand(args, word) {
 }
 
 // Phone keyboards turn "--" into a dash. It counts as "--" only right before a
-// known flag name, so an ordinary dash in an objective stays a dash.
-function restoreTypedDashes(token) {
+// known flag name, so an ordinary dash in an objective stays a dash. Flag names
+// that are ordinary words also need a value of their kind after them.
+const WORD_FLAG_VALUES = {
+  success: /^\s+["'“”„]/,
+  constraints: /^\s+["'“”„]/,
+  budget: /^\s+["'“”„]?\d/,
+  mode: /^\s+["'“”„]?(?:normal|ordered)(?![\p{L}\p{N}-])/iu,
+}
+function restoreTypedDashes(token, rest) {
   const name = token.match(/^[–—]([a-zA-Z-]+)(?==|$)/)?.[1]
-  return name && Object.hasOwn(GOAL_FLAG_SPECS, `--${name}`) ? `--${token.slice(1)}` : token
+  if (!name || !Object.hasOwn(GOAL_FLAG_SPECS, `--${name}`)) return token
+  const isFlag = token.includes("=") || !Object.hasOwn(WORD_FLAG_VALUES, name) || WORD_FLAG_VALUES[name].test(rest)
+  return isFlag ? `--${token.slice(1)}` : token
 }
 
 // Splits a sequence at newlines and `;`, except inside quotes and code fences.
@@ -302,9 +314,10 @@ function splitObjectives(text) {
 
 // Goal flags in text that is stored as it is, outside quotes and code fences.
 function goalFlagsIn(text) {
-  const unquoted = String(text).replace(/```[\s\S]*?```|"[^"]*"|[“”„][^“”„]*[“”]/g, " ")
-  const flags = unquoted.match(/(?<=^|\s)(?:--|[–—])[a-z-]+(?==|\s|$)/gi) || []
-  return [...new Set(flags.map((flag) => flag.replace(/^[–—]/, "--")))].filter((flag) => Object.hasOwn(GOAL_FLAG_SPECS, flag.toLowerCase()))
+  const unquoted = String(text).replace(/```[\s\S]*?```|"[^"]*"|[“”„][^“”„]*[“”]/g, ' "" ')
+  const flags = Array.from(unquoted.matchAll(/(?<=^|\s)(?:--|[–—])[a-z-]+(=?)(?<==|(?=\s|$))/gi), (match) =>
+    restoreTypedDashes(match[0], unquoted.slice(match.index + match[0].length)).replace(/=$/, ""))
+  return [...new Set(flags)].filter((flag) => Object.hasOwn(GOAL_FLAG_SPECS, flag.toLowerCase()))
 }
 
 // OpenCode message parts are a discriminated union tagged by `type`. A tool
@@ -765,6 +778,8 @@ function emitLedgerEvent(goal, type, detail, timestamp) {
         stopReason: goal.stopReason,
         blockedReason: goal.blockedReason,
         ordered: sessionOrdered.has(goal.sessionID),
+        auditRejections: goal.auditRejections,
+        originalObjective: goal.originalObjective,
       },
       type,
       detail,
@@ -946,6 +961,8 @@ function reconstructGoalsFromLedger(entries) {
       constraints: typeof snapshot.constraints === "string" ? snapshot.constraints : "",
       mode: normalizeMode(snapshot.mode) || "normal",
       options: isPlainObject(snapshot.options) ? snapshot.options : {},
+      auditRejections: snapshot.auditRejections,
+      originalObjective: snapshot.originalObjective,
       stopped: snapshot.stopped === true,
       stopReason: typeof snapshot.stopReason === "string" ? snapshot.stopReason : "",
       blockedReason:
@@ -2099,6 +2116,12 @@ async function applyParsedStateFile(raw, client, onlySessionID = null) {
 // The state file loaded, but without some of its entries. Bring back the live
 // goals that only the ledger still knows, paused, in their original order.
 async function restoreMissingGoalsFromLedger(persistenceOptions, client, sessionID, raw) {
+  // Only an entry that was left out may come back. A goal the file does not
+  // mention was ended there, even if the ledger missed the event.
+  const rejected = JSON.parse(raw).goals.slice(0, MAX_PERSISTED_ENTRIES).filter((goal) => !normalizePersistedGoal(goal))
+  if (!rejected.length) return
+  const rejectedIDs = new Set(rejected.map((goal) => goal?.goalId))
+  const unnamed = rejected.some((goal) => typeof goal?.goalId !== "string" || !goal.goalId.trim())
   const entries = (await readLedgerEntries(persistenceOptions.ledgerFilePath, {
     maxBytes: persistenceOptions.ledgerMaxBytes,
     retentionFiles: persistenceOptions.ledgerRetentionFiles,
@@ -2107,7 +2130,8 @@ async function restoreMissingGoalsFromLedger(persistenceOptions, client, session
   for (const stub of reconstructGoalsFromLedger(entries)) {
     const goal = normalizePersistedGoal(stub)
     const known = sessionGoals.get(sessionID)
-    if (!goal || known?.has(goal.goalId) || (known?.size || 0) >= MAX_LIVE_GOALS_PER_SESSION) continue
+    if (!goal || !(unnamed || rejectedIDs.has(goal.goalId))) continue
+    if (known?.has(goal.goalId) || (known?.size || 0) >= MAX_LIVE_GOALS_PER_SESSION) continue
     const hydrated = deserializeGoal(goal)
     registerSessionGoal(hydrated)
     if (stub.ordered) sessionOrdered.add(sessionID)
@@ -2401,11 +2425,21 @@ async function migrateLegacyState(persistenceOptions, client) {
       if (currentRuntime().disposed) return
       if (await pathExists(persistenceOptions.migrationMarkerPath)) return
 
-      const state = await readPersistedStateFile(candidate.stateFilePath, client)
-      const ledgerEntries = await readLedgerEntries(candidate.ledgerFilePath, {
-        maxBytes: persistenceOptions.ledgerMaxBytes,
-        retentionFiles: persistenceOptions.ledgerRetentionFiles,
-      })
+      let state
+      let ledgerEntries
+      try {
+        state = await readPersistedStateFile(candidate.stateFilePath, client)
+        ledgerEntries = await readLedgerEntries(candidate.ledgerFilePath, {
+          maxBytes: persistenceOptions.ledgerMaxBytes,
+          retentionFiles: persistenceOptions.ledgerRetentionFiles,
+        })
+      } catch (error) {
+        if (candidate.stateFilePath === persistenceOptions.stateFilePath) throw error
+        // An old file in the home directory must not lock every project out.
+        // Without the marker, a later start tries the migration again.
+        await logPluginError(client, `Could not read old goal state at ${candidate.stateFilePath}; it was not migrated.`, error)
+        return
+      }
       if (state.status === "invalid" && ledgerEntries.length === 0) return
       if (state.status === "missing" && ledgerEntries.length === 0) return
 
@@ -2479,7 +2513,12 @@ async function migrateLegacyState(persistenceOptions, client) {
 async function loadPersistedSessionState(persistence, client, sessionID) {
   const state = await readPersistedStateFile(persistence.stateFilePath, client)
   if (state.status === "loaded") {
-    if ((await applyParsedStateFile(state.raw, client, sessionID)) === "partial") {
+    const partial = (await applyParsedStateFile(state.raw, client, sessionID)) === "partial"
+    if (partial) await restoreMissingGoalsFromLedger(persistence, client, sessionID, state.raw)
+    const reconciliation = await reconcileLoadedStateWithLedger(persistence, client, sessionID)
+    // Copy only once the ledger was read: a load that fails there is retried,
+    // and each retry would leave another copy.
+    if (partial) {
       const copyPath = `${persistence.stateFilePath}.corrupt.${Date.now()}.${randomUUID()}`
       try {
         await fs.copyFile(persistence.stateFilePath, copyPath)
@@ -2487,9 +2526,7 @@ async function loadPersistedSessionState(persistence, client, sessionID) {
       } catch (error) {
         await logPluginError(client, "Could not copy the partly invalid goal state", error)
       }
-      await restoreMissingGoalsFromLedger(persistence, client, sessionID, state.raw)
     }
-    const reconciliation = await reconcileLoadedStateWithLedger(persistence, client, sessionID)
     return reconciliation.blocked > 0 ? "reconciled-blocked" : "loaded"
   }
   const recovered = await reconstructFromLedger(persistence, client, sessionID)
@@ -2668,10 +2705,10 @@ async function logPluginDebug(client, message, error) {
 function parseGoalArguments(args, defaults) {
   const parts = Array.from(
     args.matchAll(
-      /```([\s\S]*?)```|(?:--|[–—])[a-zA-Z-]+=(?:"[^"]*"|'[^']*'|[“”„][^“”„]*[“”])|"[^"]*"|'[^']*'|[“”„][^“”„]*[“”]|\S+/g,
+      /```([\s\S]*?)```|(?:--|[–—])[a-zA-Z-]+=(?:"[^"]*"|'[^']*'|[“”„][^“”„]*[“”])(?![\p{L}\p{N}])|"[^"]*"|'[^']*'|[“”„][^“”„]*[“”]|\S+/gu,
     ),
     (match) => ({
-      value: match[1] ?? restoreTypedDashes(match[0]),
+      value: match[1] ?? restoreTypedDashes(match[0], args.slice(match.index + match[0].length)),
       literal: match[1] !== undefined,
       start: match.index,
       end: match.index + match[0].length,
@@ -3638,6 +3675,7 @@ function buildGoalState(sessionID, condition, options, meta = {}, lastStatus = "
 const USER_STOP_REASONS = new Set(["user interrupted", "permission rejected"])
 
 const AGENT_UPDATE_STATUSES = new Set(["complete", "blocked", "paused", "resumed"])
+const SESSION_LOOKUP_TIMEOUT_MS = 5000
 // Rejected audits an agent may resume from before the user has to step in.
 const MAX_AUDIT_REJECTIONS = 3
 const AGENT_COMPLETE_SUCCESS = "Goal marked complete and archived."
@@ -3695,6 +3733,18 @@ function buildAgentToolHandlers({
     return goalToolFailure(
       "audit_retry_limit",
       `The completion of this goal was rejected ${goal.auditRejections} times in a row, so agent tools cannot resume or complete it. Ask the user to run /${commandName} resume.`,
+    )
+  }
+
+  // Replacing or clearing the goal would drop the user's stop, the rejection
+  // count and the original objective, so it is refused where resuming is.
+  function agentDiscardRefusal(sessionID, action) {
+    const goal = goalStates.get(sessionID)
+    if (!goal || !(goal.heldByUser || goal.auditRejections >= MAX_AUDIT_REJECTIONS)) return null
+    const command = action === "replace" ? `/${commandName} <objective>` : `/${commandName} clear`
+    return goalToolFailure(
+      goal.heldByUser ? "held_by_user" : "audit_retry_limit",
+      `${goal.heldByUser ? "The user stopped this goal" : `The completion of this goal was rejected ${goal.auditRejections} times in a row`}, so agent tools cannot ${action} it. Ask the user to run ${command}.`,
     )
   }
 
@@ -3782,6 +3832,8 @@ function buildAgentToolHandlers({
     if (childRefusal) return goalToolFailure("agent_authority", childRefusal)
     const replaceLock = agentLockMessage(sessionID, "replace")
     if (replaceLock) return goalToolFailure("agent_authority", replaceLock)
+    const stopRefusal = agentDiscardRefusal(sessionID, "replace")
+    if (stopRefusal) return stopRefusal
     // A new goal is a new budget, so it takes a user's message to start one. In a
     // turn the plugin opened, nobody asked for it.
     const opener = currentRuntime().turnOpeners.get(sessionID)
@@ -4199,6 +4251,8 @@ function buildAgentToolHandlers({
   async function clearGoal(sessionID) {
     const clearLock = agentLockMessage(sessionID, "clear")
     if (clearLock) return clearLock
+    const stopRefusal = agentDiscardRefusal(sessionID, "clear")
+    if (stopRefusal) return stopRefusal.message
     // Mirror `/goal clear`: drop the ordered flag, ALL backgrounded goals, and the
     // focused goal + result. Without sessionGoals.delete, background goals added via
     // `/goal add` survive clear and resurrect as the focused goal on restart.
@@ -4811,20 +4865,6 @@ function createChildSessionAuditor(
   }
 }
 
-// Boolean options and their defaults.
-const BOOLEAN_PLUGIN_OPTIONS = {
-  noInterruptOnUserMessage: false,
-  noContinueWhileChildrenActive: false,
-  persistState: true,
-  registerCommand: true,
-  registerTools: true,
-  registerAgents: true,
-  sessionTitleStatus: false,
-  allowGoalExecutionFromPlan: false,
-  completionAudit: false,
-  lifecycleMessages: true,
-  auditMessages: true,
-}
 const TEXT_PLUGIN_OPTIONS = ["stateFilePath", "ledgerFilePath", "commandName"]
 const FUNCTION_PLUGIN_OPTIONS = ["auditor", "lifecycleMessenger", "auditMessenger"]
 // `cwd` and `env` are internal; the agent names are validated when the agents
@@ -4857,16 +4897,13 @@ function checkPluginOptions(given) {
   for (const [name, value] of Object.entries(options)) {
     if (value === undefined || value === null) continue
     if (Object.hasOwn(BOOLEAN_PLUGIN_OPTIONS, name)) {
-      if (typeof value === "boolean") continue
-      const word = typeof value === "string" ? value.trim().toLowerCase() : ""
-      if (word === "true" || word === "false") {
-        options[name] = word === "true"
-        problems.push(`${name}: ${describe(value)} is text, read as ${word} (write it without quotes)`)
-        continue
+      const read = readBooleanOption(name, value)
+      options[name] = read.value
+      if (read.source === "text") {
+        problems.push(`${name}: ${describe(value)} is text, read as ${read.value} (write it without quotes)`)
+      } else if (read.source === "invalid") {
+        reject(name, read.value)
       }
-      // Never switch an audit off because its value was written oddly.
-      options[name] = name === "completionAudit" ? Boolean(value) : BOOLEAN_PLUGIN_OPTIONS[name]
-      reject(name, options[name])
     } else if (Object.hasOwn(numbers, name)) {
       if (Number(value) !== numbers[name]) reject(name, numbers[name])
     } else if (name === "agentGoalAuthority") {
@@ -5318,12 +5355,20 @@ async function createGoalPlugin({ client, directory } = {}, givenOptions = {}) {
   const childSessionRefusal = async (sessionID) => {
     if (typeof client?.session?.get !== "function") return ""
     let session
+    let timer
     try {
-      session = await sessionApi.get(sessionID)
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("the host did not answer")), SESSION_LOOKUP_TIMEOUT_MS)
+      })
+      // One retry, so a single failed request does not refuse a normal session.
+      const lookup = () => sessionApi.get(sessionID)
+      session = await Promise.race([lookup().catch(lookup), timeout])
       if (!isPlainObject(session) || session.error) throw new Error("the host returned no session record")
     } catch (error) {
       await logPluginError(client, "Goal not set: the session lookup failed", error)
       return `The goal was not set: the plugin could not check whether this is a subagent session (${summarizeText(error?.message || error, 200)}). Ask the user to run /${commandName} <objective>.`
+    } finally {
+      clearTimeout(timer)
     }
     return session.parentID
       ? `A subagent cannot start a goal. Return to the main session, where the user can run /${commandName} <objective>.`
@@ -5760,12 +5805,15 @@ async function createGoalPlugin({ client, directory } = {}, givenOptions = {}) {
     if (persistence && !(await persistence.lease.isHeld().catch(() => true))) {
       if (runtime.sessionPersistence.get(sessionID) === persistence) {
         runtime.sessionPersistence.delete(sessionID)
-        await persistence.lease.release().catch(() => false)
-        announceLifecycle(sessionID, `Goal stopped — its saved files were deleted. Run /${commandName} status.`)
-        await enterPassiveSession(
+        // Passive before any await: a hook that finds neither state would load
+        // the session again, and entering passive would then wipe its goals.
+        const passive = enterPassiveSession(
           sessionID,
           Object.assign(new Error("the persistence lease of this session was deleted"), { code: PERSISTENCE_LEASE_LOST }),
         )
+        await persistence.lease.release().catch(() => false)
+        announceLifecycle(sessionID, `Goal stopped — its saved files were deleted. Run /${commandName} status.`)
+        await passive
       }
       return null
     }
@@ -6207,6 +6255,11 @@ async function createGoalPlugin({ client, directory } = {}, givenOptions = {}) {
         // While a handoff report is being judged the goal only looks as if it runs.
         const judgingHandoff = handoffsUnderReview.has(goal)
         if (!goal.stopped && !judgingHandoff) {
+          // A sequence can bring back a goal that had reached the audit limit.
+          if (goal.auditRejections) {
+            goal.auditRejections = 0
+            await persist(sessionID)
+          }
           replaceCommandOutputText(output, "Goal is already running.")
           return
         }
@@ -6448,6 +6501,7 @@ async function createGoalPlugin({ client, directory } = {}, givenOptions = {}) {
           pushHistory(current, "backgrounded", "Backgrounded when focus switched to another goal.")
         }
         target.heldByUser = false
+        target.auditRejections = 0
         target.handoffPending = false
         target.stopped = false
         target.stopReason = ""
@@ -7021,6 +7075,8 @@ async function createGoalPlugin({ client, directory } = {}, givenOptions = {}) {
         await logPluginError(client, "Failed to read a finished command turn", error)
         const waitingGoal = goalStates.get(sessionID)
         if (!waitingGoal || waitingGoal.stopped || runtime.disposed) return
+        // The host ends a turn with two idle events; one failure counts once.
+        if (runtime.continuationRetries.has(sessionID) || activeContinues.has(sessionID)) return
         waitingGoal.promptFailures += 1
         const failure = `Auto-continue failed: ${error?.message || error}`
         if (waitingGoal.promptFailures >= waitingGoal.options.maxPromptFailures) {
@@ -7096,6 +7152,8 @@ async function createGoalPlugin({ client, directory } = {}, givenOptions = {}) {
         const assistantChanged = summarizeText(latestText) !== summarizeText(previousAssistantText)
         const assistantRepeated =
           latestAssistantID && latestAssistantID === activeGoalAfterMessages.lastAssistantMessageID
+        // The pass that missed this idle has already scored the same turn.
+        if (event?.[MISSED_IDLE_EVENT_FLAG] && assistantRepeated) childWakeEvent = true
         // A retained pre-compaction assistant must not be scored as fresh
         // progress, so the compaction source gates checkpointing and the stall
         // heuristics. It must NOT gate the terminal checks: a [goal:complete] or
@@ -7111,6 +7169,11 @@ async function createGoalPlugin({ client, directory } = {}, givenOptions = {}) {
             activeGoalAfterMessages.compactionSourceAssistantMessageID &&
             activeGoalAfterMessages.compactionSourceAssistantMessageID === latestAssistantID,
           )
+        // A refused prompt or a wait for children brings the handler back to the
+        // same report, which still belongs to the goal before this one.
+        if (activeGoalAfterMessages.skipNextTerminalCheck && latestAssistantID) {
+          setBoundedMessageValue(currentRuntime().suppressedCommandAssistants, latestAssistantID, sessionID)
+        }
         activeGoalAfterMessages.skipNextTerminalCheck = false
 
         if (!activationBoundary && latestText && (!assistantRepeated || assistantChanged)) {
@@ -7840,7 +7903,9 @@ async function createGoalPlugin({ client, directory } = {}, givenOptions = {}) {
           !activeContinues.has(sessionID) &&
           currentRuntime().sessionStatuses.get(sessionID) === "idle"
         ) {
-          await hooks.event({ event: { type: "session.idle", properties: { sessionID } } })
+          await hooks.event({
+            event: { type: "session.idle", properties: { sessionID }, [MISSED_IDLE_EVENT_FLAG]: !promotedNext },
+          })
         }
       }
     },

@@ -176,7 +176,7 @@ test("a verifier holds up neither other sessions nor a stop in its own", async (
     h.emit("session.execution.interrupted", { sessionID: "ses_a", reason: "user" })
     await waitFor(() => h.state("ses_a").stopped, "Stop reached A during its own verifier", 1500)
     assert.equal(h.state("ses_a").stopReason, "user interrupted")
-    assert.equal(h.log.find((entry) => entry.name === "create").input.parentID, "ses_a")
+    assert.equal(h.log.find((entry) => entry.name === "create").input.metadata["opencode-goal-plugin"].parentSessionID, "ses_a")
     const started = Date.now()
     await h.cleanup()
     assert.ok(Date.now() - started < 3000, "dispose does not wait for a stuck verifier")
@@ -222,22 +222,16 @@ test("events of one session stay in order, and a deleted session's queue is drop
   } finally { release(); await cleanup() }
 })
 
-test("audit children are created under their parent, also on hosts that refuse the field", async () => {
+test("audit children are linked to their parent in metadata only", async () => {
   const inputs = []
   const client = createV2Client({
-    session: {
-      create: async (input) => {
-        inputs.push(input)
-        if ("parentID" in input) throw new Error("unknown field parentID")
-        return { id: "child" }
-      },
-    },
+    session: { create: async (input) => { inputs.push(input); return { id: "child" } } },
   }, createHostState(), {})
   const created = await client.session.create({ title: "audit", parentID: "parent" })
   assert.equal(created.parentID, "parent")
-  assert.equal(inputs.length, 2)
-  assert.equal(inputs[0].parentID, "parent")
-  assert.equal(inputs[1].metadata["opencode-goal-plugin"].parentSessionID, "parent")
+  assert.equal(inputs.length, 1)
+  assert.equal("parentID" in inputs[0], false)
+  assert.equal(inputs[0].metadata["opencode-goal-plugin"].parentSessionID, "parent")
 })
 
 test("/goal passes mentioned agents and skills on with work, not with a report", async () => {

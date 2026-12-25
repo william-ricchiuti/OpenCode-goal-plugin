@@ -26,6 +26,7 @@
  */
 
 import { z } from "zod"
+import { readBooleanOption } from "./boolean-options.js"
 import { applyNativeGoalConfig } from "./native-agent-config.js"
 
 export const PLUGIN_ID = "opencode-goal-plugin"
@@ -526,6 +527,7 @@ async function assertVerifierOwnership(ctx, name) {
  */
 export function createV2Client(ctx, host = createHostState(), options = ctx.options || {}) {
   const session = ctx.session
+  const completionAudit = readBooleanOption("completionAudit", options.completionAudit).value
 
   const submitPrompt = async (input = {}) => {
     const sessionID = sessionIDOf(input)
@@ -537,7 +539,7 @@ export function createV2Client(ctx, host = createHostState(), options = ctx.opti
     // V2's own command runner does.
     if (typeof input.agent === "string" && input.agent.trim()) {
       const agent = input.agent.trim()
-      if (options.completionAudit && agent === (options.verifierAgentName || "goal-verify")) {
+      if (completionAudit && agent === (options.verifierAgentName || "goal-verify")) {
         await assertVerifierOwnership(ctx, agent)
       }
       await session.switchAgent({ sessionID, agent })
@@ -608,23 +610,17 @@ export function createV2Client(ctx, host = createHostState(), options = ctx.opti
         const { parentID, ...rest } = isPlainObject(input) ? input : {}
         const metadata = { ...(isPlainObject(rest.metadata) ? rest.metadata : {}) }
         if (typeof parentID === "string" && parentID) {
-          // Hosts from 2.0.26 on accept `parentID` and link the child to its
-          // parent. Older ones ignore or refuse it, so the link is also kept in
-          // session metadata and echoed back on the created record.
+          // Keep the link in metadata only. A host-level `parentID` makes
+          // OpenCode 2.6 post the child's last text to the parent and wake it,
+          // and makes the child inherit the parent session's permissions, which
+          // outrank the verifier agent's own rules.
           metadata[MARKER_KEY] = {
             ...(isPlainObject(metadata[MARKER_KEY]) ? metadata[MARKER_KEY] : {}),
             parentSessionID: parentID,
           }
         }
-        if (typeof parentID !== "string" || !parentID) {
-          return unwrap(await session.create({ ...rest, metadata }))
-        }
-        let created
-        try {
-          created = unwrap(await session.create({ ...rest, parentID, metadata }))
-        } catch {
-          created = unwrap(await session.create({ ...rest, metadata }))
-        }
+        const created = unwrap(await session.create({ ...rest, metadata }))
+        if (typeof parentID !== "string" || !parentID) return created
         return isPlainObject(created) ? { ...created, parentID: created.parentID || parentID } : created
       },
       async get(input) {
@@ -1027,8 +1023,8 @@ export function createV2Setup(goalPluginFactory) {
 
     /* ---------------- native goal agents ---------------- */
 
-    const registerAgents = options.registerAgents !== false
-    const completionAudit = options.completionAudit === true
+    const registerAgents = readBooleanOption("registerAgents", options.registerAgents).value
+    const completionAudit = readBooleanOption("completionAudit", options.completionAudit).value
     const verifierAgentName = options.verifierAgentName || "goal-verify"
     let configValidated = false
 
