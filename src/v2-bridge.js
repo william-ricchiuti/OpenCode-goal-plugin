@@ -26,6 +26,7 @@
  */
 
 import { z } from "zod"
+import { readBooleanOption } from "./boolean-options.js"
 import { applyNativeGoalConfig } from "./native-agent-config.js"
 
 export const PLUGIN_ID = "opencode-goal-plugin"
@@ -194,6 +195,7 @@ export function normalizeMessage(message, sessionID, parentID = "") {
     metadata: message.metadata,
   }
   if (role === "assistant") normalized.parentID = parentID
+  if (role === "compaction") normalized.status = message.status
   if (isPlainObject(message.tokens)) normalized.tokens = message.tokens
   if (typeof message.cost === "number") normalized.cost = message.cost
   if (typeof message.agent === "string") normalized.agent = message.agent
@@ -203,12 +205,17 @@ export function normalizeMessage(message, sessionID, parentID = "") {
   return normalized
 }
 
-/** Normalize a whole transcript, deriving each assistant message's parent. */
-export function normalizeMessageList(messages, sessionID) {
+/**
+ * Normalize a whole transcript, deriving each assistant message's parent.
+ * The host cuts the transcript at the last compaction, so the user message that
+ * opened the turn can be missing; `knownParents` supplies the parent recorded
+ * when the step started.
+ */
+export function normalizeMessageList(messages, sessionID, knownParents) {
   const normalized = []
   let lastUserMessageID = ""
   for (const message of Array.isArray(messages) ? messages : []) {
-    const entry = normalizeMessage(message, sessionID, lastUserMessageID)
+    const entry = normalizeMessage(message, sessionID, lastUserMessageID || knownParents?.get(message?.id) || "")
     if (!entry) continue
     if (entry.role === "user") lastUserMessageID = entry.id
     normalized.push(entry)
@@ -230,6 +237,7 @@ export function createHostState() {
   return {
     statuses: new Map(),
     children: new Map(),
+    childSessionIDs: new Set(),
     assistantAgents: new Map(),
     assistantParents: new Map(),
     lastPromptMessageIDs: new Map(),
@@ -253,6 +261,7 @@ function rememberChild(host, data) {
     host.children.set(parentID, children)
   }
   children.add(sessionID)
+  host.childSessionIDs.add(sessionID)
 }
 
 function forgetSession(host, sessionID) {
@@ -260,6 +269,7 @@ function forgetSession(host, sessionID) {
   host.statuses.delete(sessionID)
   host.lastPromptMessageIDs.delete(sessionID)
   host.children.delete(sessionID)
+  host.childSessionIDs.delete(sessionID)
   for (const [parentID, children] of host.children) {
     if (children.delete(sessionID) && children.size === 0) host.children.delete(parentID)
   }
@@ -410,7 +420,8 @@ export function toV1Event(event, host = createHostState()) {
       const agent = host.assistantAgents.get(messageID) || ""
       host.assistantAgents.delete(messageID)
       const parentID = host.assistantParents.get(messageID) ?? host.lastPromptMessageIDs.get(sessionID)
-      host.assistantParents.delete(messageID)
+      // The entry stays (the map is capped): after a compaction it is the only
+      // record of which prompt this message answers.
       // Title and compaction model runs are host bookkeeping, not goal work:
       // charging them to the goal budget (or pausing on their failure) would
       // corrupt the run the same way V1's own filters did.
@@ -436,6 +447,36 @@ export function toV1Event(event, host = createHostState()) {
       return null
   }
 }
+
+/**
+ * The host tells the folder a session leaves about the move, then sends every
+ * later event to the new folder only. A goal left active here would look alive
+ * and never run again, so the move is reported as the end of its turn. Returns
+ * `null` when the session arrived here, or was never seen here.
+ */
+export function toSessionMovedAway(event, directory, host) {
+  const sessionID = event?.data?.sessionID
+  const destination = event?.data?.location?.directory
+  if (typeof sessionID !== "string" || typeof destination !== "string") return null
+  if (normalizeDirectory(destination) === normalizeDirectory(directory)) return null
+  if (!host.statuses.has(sessionID) && !host.lastPromptMessageIDs.has(sessionID)) return null
+  return {
+    id: typeof event.id === "string" ? event.id : "",
+    type: "session.error",
+    properties: {
+      sessionID,
+      error: { name: "SessionInterruptedError", message: "session moved to another folder" },
+    },
+  }
+}
+
+// How a child session ends without `session.idle`. OpenCode 1 followed every
+// error with an idle event, and a parent waiting for its children needs one.
+const CHILD_END_EVENTS = new Set([
+  "session.execution.failed",
+  "session.execution.interrupted",
+  "session.deleted",
+])
 
 /* ------------------------------------------------------------------ *
  * V2 session client
@@ -486,6 +527,7 @@ async function assertVerifierOwnership(ctx, name) {
  */
 export function createV2Client(ctx, host = createHostState(), options = ctx.options || {}) {
   const session = ctx.session
+  const completionAudit = readBooleanOption("completionAudit", options.completionAudit).value
 
   const submitPrompt = async (input = {}) => {
     const sessionID = sessionIDOf(input)
@@ -497,7 +539,7 @@ export function createV2Client(ctx, host = createHostState(), options = ctx.opti
     // V2's own command runner does.
     if (typeof input.agent === "string" && input.agent.trim()) {
       const agent = input.agent.trim()
-      if (options.completionAudit && agent === (options.verifierAgentName || "goal-verify")) {
+      if (completionAudit && agent === (options.verifierAgentName || "goal-verify")) {
         await assertVerifierOwnership(ctx, agent)
       }
       await session.switchAgent({ sessionID, agent })
@@ -527,7 +569,7 @@ export function createV2Client(ctx, host = createHostState(), options = ctx.opti
         const sessionID = sessionIDOf(input)
         if (!sessionID) return []
         const raw = await session.context({ sessionID })
-        const list = normalizeMessageList(raw, sessionID)
+        const list = normalizeMessageList(raw, sessionID, host.assistantParents)
         const limit = Number(
           isPlainObject(input) && isPlainObject(input.query)
             ? input.query.limit
@@ -555,7 +597,7 @@ export function createV2Client(ctx, host = createHostState(), options = ctx.opti
           if (typeof session.wait === "function") {
             const sessionID = sessionIDOf(input)
             await session.wait({ sessionID })
-            const messages = normalizeMessageList(await session.context({ sessionID }), sessionID)
+            const messages = normalizeMessageList(await session.context({ sessionID }), sessionID, host.assistantParents)
             const assistant = [...messages].reverse().find(message => message.info?.role === "assistant" || message.role === "assistant")
             return assistant ? { parts: assistant.parts } : admitted
           }
@@ -568,9 +610,10 @@ export function createV2Client(ctx, host = createHostState(), options = ctx.opti
         const { parentID, ...rest } = isPlainObject(input) ? input : {}
         const metadata = { ...(isPlainObject(rest.metadata) ? rest.metadata : {}) }
         if (typeof parentID === "string" && parentID) {
-          // V2's public create API has no parentID field. Record the link in
-          // session metadata so the relationship is durable and reportable,
-          // then echo it back on the created record.
+          // Keep the link in metadata only. A host-level `parentID` makes
+          // OpenCode 2.6 post the child's last text to the parent and wake it,
+          // and makes the child inherit the parent session's permissions, which
+          // outrank the verifier agent's own rules.
           metadata[MARKER_KEY] = {
             ...(isPlainObject(metadata[MARKER_KEY]) ? metadata[MARKER_KEY] : {}),
             parentSessionID: parentID,
@@ -600,12 +643,16 @@ export function createV2Client(ctx, host = createHostState(), options = ctx.opti
         if (known && known.size) return [...known].map((id) => ({ id }))
         // Prefer a live query when the host exposes it; otherwise fall back to
         // the event-observed map. Both fail open (no children) when unknown.
+        const remember = (list) => {
+          for (const child of list) if (typeof child?.id === "string") host.childSessionIDs.add(child.id)
+          return list
+        }
         if (typeof session.list === "function") {
           try {
             const listed = unwrap(await session.list({ parentID }))
-            if (Array.isArray(listed)) return listed
+            if (Array.isArray(listed)) return remember(listed)
             // OpenCode 2.2 pages the result as `{ data, cursor }`.
-            if (Array.isArray(listed?.data)) return listed.data
+            if (Array.isArray(listed?.data)) return remember(listed.data)
           } catch {
             // fall through to the observed map
           }
@@ -697,6 +744,12 @@ export function translateV1Agent(id, definition) {
  * Setup
  * ------------------------------------------------------------------ */
 
+// Reports of control commands (`/goal status`, `/goal pause`) open with this tag.
+const CONTROL_COMMAND_TAG = "<goal_command_control>"
+
+// Longest a dispose waits for event handlers that were still running.
+const DISPOSE_WAIT_MS = 1000
+
 /** Mirrors the plugin's `commandName` normalization (leading slash stripped). */
 export function normalizeCommandName(value) {
   const raw = typeof value === "string" && value.trim() ? value.trim().replace(/^\/+/, "").trim() : ""
@@ -731,6 +784,16 @@ export function createV2Setup(goalPluginFactory) {
     } catch (error) {
       logError("OpenCode 2 dispose hook failed", error?.stack || error?.message || error)
     }
+    // Queued events were cancelled by `host.disposed`. Handlers already running
+    // see the disposed runtime and end; do not hang on one stuck in a host call.
+    if (instance.eventRuns.size) {
+      let timer
+      await Promise.race([
+        Promise.allSettled([...instance.eventRuns]),
+        new Promise((resolve) => { timer = setTimeout(resolve, DISPOSE_WAIT_MS) }),
+      ])
+      clearTimeout(timer)
+    }
   })()
 
   const setupInstance = async function setup(ctx) {
@@ -738,6 +801,7 @@ export function createV2Setup(goalPluginFactory) {
       host: createHostState(),
       registrations: [],
       timers: new Set(),
+      eventRuns: new Set(),
       controller: new AbortController(),
       hooks: null,
       disposePromise: null,
@@ -752,7 +816,7 @@ export function createV2Setup(goalPluginFactory) {
   }
 
   async function wireInstance(ctx, instance) {
-    const { host, registrations, timers, controller } = instance
+    const { host, registrations, timers, controller, eventRuns } = instance
     const directory = ctx?.location?.directory || process.cwd()
     // V2's session API only speaks the flat argument shape; the compatibility
     // adapter probes the legacy generated-client shape otherwise.
@@ -959,8 +1023,8 @@ export function createV2Setup(goalPluginFactory) {
 
     /* ---------------- native goal agents ---------------- */
 
-    const registerAgents = options.registerAgents !== false
-    const completionAudit = options.completionAudit === true
+    const registerAgents = readBooleanOption("registerAgents", options.registerAgents).value
+    const completionAudit = readBooleanOption("completionAudit", options.completionAudit).value
     const verifierAgentName = options.verifierAgentName || "goal-verify"
     let configValidated = false
 
@@ -1030,9 +1094,17 @@ export function createV2Setup(goalPluginFactory) {
         const retained = new Set(
           output.parts.filter((part) => part?.type === "file" && part.uri).map((part) => part.uri),
         )
+        const text = String(marked.text || "")
+        // Mentioned agents and skills belong to the work, as in the host's own
+        // goal command; a status or pause report has no use for them.
+        const startsWork = !text.startsWith(CONTROL_COMMAND_TAG)
+        const attached = (key) =>
+          startsWork && Array.isArray(prompt[key]) && prompt[key].length ? { [key]: prompt[key] } : {}
         const payload = {
           sessionID,
-          text: String(marked.text || ""),
+          text,
+          ...attached("agents"),
+          ...attached("skills"),
           metadata: { [MARKER_KEY]: marked.metadata[MARKER_KEY] },
           ...(files.length ? { files: files.filter((file) => retained.has(file.uri)) } : {}),
           ...(typeof invocation.delivery === "string" ? { delivery: invocation.delivery } : {}),
@@ -1047,11 +1119,66 @@ export function createV2Setup(goalPluginFactory) {
 
     /* ---------------- event stream ---------------- */
 
+    // One queue per session: a verifier or cooldown in one session must not hold
+    // up another session's events. Events without a session share the "" queue.
+    const lanes = new Map()
+
+    const runEventHook = (event) => {
+      const run = Promise.resolve()
+        .then(() => hooks.event({ event }))
+        .catch((error) => hookError("event", error))
+        .finally(() => eventRuns.delete(run))
+      eventRuns.add(run)
+      return run
+    }
+
+    const enqueueEvent = (event) => {
+      const key = event.properties?.sessionID || ""
+      let lane = lanes.get(key)
+      if (!lane) {
+        lane = { tail: Promise.resolve(), pending: 0, cancelled: false }
+        lanes.set(key, lane)
+      }
+      const drivesGoal =
+        event.type === "session.idle" ||
+        (event.type === "session.status" && event.properties?.status?.type === "idle")
+      lane.pending += 1
+      lane.tail = lane.tail.then(async () => {
+        if (!host.disposed && !lane.cancelled) {
+          const run = runEventHook(event)
+          // The idle handler can wait minutes on a verifier or a cooldown, and a
+          // stop, an error or a prompt must reach the goal meanwhile. OpenCode 1
+          // never awaited event hooks, so the goal loop expects the overlap.
+          if (!drivesGoal) await run
+        }
+        lane.pending -= 1
+        if (lane.pending === 0 && lanes.get(key) === lane) lanes.delete(key)
+      })
+    }
+
+    const cancelQueuedEvents = (sessionID) => {
+      const lane = lanes.get(sessionID)
+      if (!lane) return
+      lane.cancelled = true
+      lanes.delete(sessionID)
+    }
+
     const consumeEvents = async () => {
       try {
         for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
           if (host.disposed) return
+          if (event?.type === "session.moved") {
+            // Checked before the location filter: the envelope may already
+            // name the new folder.
+            const movedAway = toSessionMovedAway(event, directory, host)
+            if (movedAway) enqueueEvent(movedAway)
+            continue
+          }
           if (!eventBelongsToLocation(event, directory)) continue
+          const endedChildID =
+            CHILD_END_EVENTS.has(event?.type) && host.childSessionIDs.has(event.data?.sessionID)
+              ? event.data.sessionID
+              : ""
           if (
             (event?.type === "command.updated" || event?.type === "config.updated") &&
             registerCommand
@@ -1065,11 +1192,14 @@ export function createV2Setup(goalPluginFactory) {
             hookError("event normalization", error)
             continue
           }
-          if (!normalized) continue
-          try {
-            await hooks.event({ event: normalized })
-          } catch (error) {
-            hookError("event", error)
+          if (event.type === "session.deleted") cancelQueuedEvents(event.data?.sessionID)
+          if (normalized) enqueueEvent(normalized)
+          if (endedChildID) {
+            enqueueEvent({
+              id: event.id ? `${event.id}:idle` : "",
+              type: "session.idle",
+              properties: { sessionID: endedChildID },
+            })
           }
         }
       } catch (error) {

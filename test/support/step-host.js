@@ -53,6 +53,13 @@ export async function createStepHost({ options = {}, directory, client: clientOv
 
   const event = (type, properties) => hooks.event({ event: { type, properties: { sessionID, ...properties } } })
 
+  let eventCounter = 0
+  const publish = (type, properties) => {
+    eventCounter += 1
+    const id = `evt-${eventCounter}`
+    void hooks.event({ event: { id, type, properties: { sessionID, ...properties } } })
+  }
+
   return {
     hooks,
     logs,
@@ -94,6 +101,40 @@ export async function createStepHost({ options = {}, directory, client: clientOv
       return entry
     },
     idle: () => event("session.status", { status: { type: "idle" } }),
+    /** Publish an event the way the real host does: with an id, not awaited. */
+    publish,
+    busy: () => publish("session.status", { status: { type: "busy" } }),
+    /** The real host ends a turn with two idle events, back to back. */
+    async hostIdle(settleMs = 40) {
+      publish("session.status", { status: { type: "idle" } })
+      publish("session.idle", {})
+      await new Promise((resolve) => setTimeout(resolve, settleMs))
+    },
+    /** One turn as the real host reports it: busy, its steps, two idles. */
+    async hostTurn(...steps) {
+      this.busy()
+      for (const step of steps) await this.step(step)
+      await this.hostIdle()
+    },
+    lastUser: () => transcript.filter((entry) => entry.info.role === "user").at(-1),
+    /** Write a message the host makes itself, which never passes chat.message. */
+    hostMessage(role, parts, info) {
+      const entry = append(role, parts, info)
+      if (role === "user") turnUserID = entry.info.id
+      publish("message.updated", { info: structuredClone(entry.info) })
+      return entry
+    },
+    /** OpenCode 1's compaction: a user message, a summary, then an event. */
+    compact({ replay } = {}) {
+      const request = this.hostMessage("user", [{ type: "compaction", auto: true }])
+      this.hostMessage("assistant", [{ type: "text", text: "Summary." }], {
+        parentID: request.info.id,
+        summary: true,
+        mode: "compaction",
+      })
+      if (replay) this.hostMessage("user", structuredClone(replay.parts))
+      publish("session.compacted", {})
+    },
     /** One whole turn: its steps, then the idle event that ends it. */
     async turn(...steps) {
       for (const step of steps) await this.step(step)

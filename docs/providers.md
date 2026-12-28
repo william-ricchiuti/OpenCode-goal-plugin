@@ -20,12 +20,14 @@ vary by provider and model:
    tool blocking and lifecycle suppression; the model may still summarize or
    paraphrase the supplied data.
    This is primarily host behavior, but it remains worth checking with each
-   provider/backend. See the [OpenCode version compatibility table](../README.md#opencode-version-compatibility)
-   for the historical v0.6.6 findings.
+   provider/backend. See the [table of tested models](reference.md#tested-models)
+   for the plugin version behind each result.
 
 All rows below were verified against real OpenCode processes with live
 provider credentials and no mocked plugin hooks on OpenCode 1.17.15 before the
-in-place command-parts change. They drove the plugin through `/goal status`,
+in-place command-parts change. The `deepseek-v4-flash-free` row was run on plugin
+version 0.6.2; the other three were first recorded for 0.5.0. None was repeated
+on the current version. They drove the plugin through `/goal status`,
 `/goal <condition> --max-turns N`, and inspected the persisted state file to
 confirm state mutations (limit parsing, turn/stop accounting, evidence-gated
 completion detection) independent of what was rendered in the terminal.
@@ -82,7 +84,7 @@ No LLM call is required to verify the plugin loads correctly — run
 specific provider/model:
 
 1. Point OpenCode at the plugin (see
-   [Local development](../README.md#local-development) in the README; on
+   [Loading a local checkout](reference.md#loading-a-local-checkout); on
    OpenCode 2 use the `.opencode/plugins/` file or a packed tarball, since a
    `file:` path to the source file is ignored) and, on OpenCode 1, register
    the `goal` command.

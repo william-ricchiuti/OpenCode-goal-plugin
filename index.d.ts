@@ -2,8 +2,10 @@
  * Type declarations for opencode-goal-plugin.
  *
  * These describe the plugin-level configuration object accepted in
- * `opencode.json` under `plugin: [["opencode-goal-plugin", { ... }]]`,
- * and the shape of the module's exports.
+ * `opencode.json` under `plugin: [["opencode-goal-plugin@0.11.5", { ... }]]`
+ * on OpenCode 1, or
+ * `plugins: [{ "package": "opencode-goal-plugin@0.11.5", "options": { ... } }]`
+ * on OpenCode 2, and the shape of the module's exports.
  */
 
 /**
@@ -175,9 +177,8 @@ export interface GoalPluginOptions {
   noProgressTokenThreshold?: number
 
   /**
-   * Grace window for low-output stalls: the goal is paused only after this
-   * many consecutive stalled low-output turns, rather than on the first
-   * one. Overridable per-goal with `--no-progress-turns`.
+   * The goal pauses on this many stalled low-output turns in a row. With
+   * the default, it pauses on the second one. Overridable per-goal with `--no-progress-turns`.
    * @default 2
    */
   noProgressTurnsBeforePause?: number
@@ -301,8 +302,8 @@ export interface GoalPluginOptions {
   /**
    * The slash command the plugin owns. Set to e.g. `"objective"` to drive
    * the workflow with `/objective` instead of `/goal`; a leading slash is
-   * tolerated and stripped. Remember to register the matching command
-   * name in your OpenCode `command` config.
+   * tolerated and stripped. On OpenCode 1, also declare the matching command
+   * name in your OpenCode `command` config. OpenCode 2 needs no entry.
    * @default "goal"
    */
   commandName?: string
@@ -350,7 +351,9 @@ export interface GoalPluginOptions {
   /**
    * Register collision-safe native `goal` and `goal-verify` agents through
    * OpenCode's config hook. `completionAudit: true` requires this to stay
-   * enabled, and then fails if an agent with the verifier's name already exists.
+   * enabled: with `false`, the plugin throws. If an agent with the verifier's
+   * name already exists, setup throws on OpenCode 1 and every completion is
+   * rejected on OpenCode 2.
    * @default true
    */
   registerAgents?: boolean

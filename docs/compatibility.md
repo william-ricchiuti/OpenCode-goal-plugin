@@ -142,7 +142,7 @@ Built-in plugins load before user plugins, and the command registry keeps the la
 
 With default options, the built-in's TUI and Desktop goal indicators stay empty, because they read the built-in's own state. Their Pause, Resume and Clear actions send `/goal pause` and so on, which this plugin then handles. If you keep both by renaming the plugin's command, use one or the other in a given session: running both loops in one session was not tested.
 
-### Hook mapping
+### Running the live acceptance test
 
 The isolated live acceptance command requires a pinned host runtime installed outside your real OpenCode config:
 
@@ -153,6 +153,8 @@ OPENCODE_V2_RUNTIME_DIR=/tmp/goal-v2-runtime GOAL_V2_FOREIGN_VERIFIER=1 npm run 
 ```
 
 The script uses an isolated HOME/config/cache and a localhost deterministic provider. It tests Plan add/sequence, Code Mode completion with the restricted verifier, and paused recovery after reload; the second mode tests rejection of a foreign verifier. `OPENCODE_V2_BINARY` can select a different binary explicitly. The positive child-retention result reflects the 2.0.16 plugin API limit described above. This optional live acceptance command is separate from the network-free behavior benchmark and does not run automatically in the release gate.
+
+### Hook mapping
 
 | OpenCode 1 | OpenCode 2 |
 | --- | --- |
@@ -174,10 +176,14 @@ Event normalization, because V2 renamed or removed the V1 event types:
 `session.execution.started` → `session.status: busy`,
 `session.execution.failed` → `session.error`, `session.execution.interrupted`
 → `session.error` (`MessageAbortedError`), `session.compaction.ended` →
-`session.compacted`, `session.step.ended` → `message.updated` (usage and
+`session.compacted`, `session.moved` to another folder → `session.error`
+(`SessionInterruptedError`, which pauses the goal), `session.step.ended` → `message.updated` (usage and
 progress), `session.agent.selected`/`session.model.selected` →
 `session.updated`, with `permission.replied`, `session.status`, and
-`session.idle` passed through.
+`session.idle` passed through. A child session that fails, is interrupted or is
+deleted also produces a `session.idle`, so that a goal waiting for it continues.
+Events of one session are passed on in order, and one session does not wait for
+another.
 
 ### Divergences from OpenCode 1
 
@@ -191,15 +197,18 @@ progress), `session.agent.selected`/`session.model.selected` →
    errors; the bridge does not pause a goal on them. Terminal provider errors
    arrive as `session.execution.failed` and pause as before.
 3. **Message parents.** V2 messages carry no `parentID`. It is derived from
-   transcript order for history reads and from the last admitted prompt for
-   live events, which is what control-command suppression correlates on.
+   transcript order for history reads (or, when a compaction has cut the prompt
+   out of the transcript, from the parent recorded when the step started) and
+   from the last admitted prompt for live events, which is what control-command suppression correlates on.
 4. **No `client.app.log`.** V2's plugin context has no structured log API, so
    advisory warnings and errors use the same console fallback V1 already uses
    when `app.log` is unavailable; debug-level diagnostics stay silent.
-5. **Completion-audit children.** The bridge does not pass `parentID` to
-   V2 `session.create`, although 2.0.26 and 2.2.2 accept it, so the host does
-   not link audit children to their parent session. The bridge records `parentSessionID` in the child's session metadata
-   and echoes it back to satisfy the auditor's integrity check. The 2.0.16
+5. **Completion-audit children.** The bridge does not pass `parentID` to V2
+   `session.create`. OpenCode 2.6 posts the last text of a child created that
+   way to its parent session and wakes it, and OpenCode 2 gives the child the
+   parent session's permissions, which outrank the verifier's own rules.
+   The link is kept as `parentSessionID` in the child's session metadata and
+   echoed back to the auditor, which requires it. The 2.0.16
    plugin context has no session-delete operation, so audit children are kept
    there; 2.0.26 and later expose `session.remove`, and the children are
    deleted after the verdict (V1 deleted them when `client.session.delete` existed).
@@ -232,25 +241,25 @@ entry:
 
 ```jsonc
 // OpenCode 1
-{ "plugin": ["opencode-goal-plugin@0.11.4"],
+{ "plugin": ["opencode-goal-plugin@0.11.5"],
   "command": { "goal": { "template": "$ARGUMENTS", "agent": "build" } } }
 
 // OpenCode 2 (the command entry is not needed and should be omitted)
-{ "plugins": ["opencode-goal-plugin@0.11.4"] }
+{ "plugins": ["opencode-goal-plugin@0.11.5"] }
 
 // OpenCode 2 with plugin options: repeat the exact package spec in object
 // form so the project entry — and its options — takes precedence over a
 // same-package entry in the user-level config (verified on 2.0.16; a
 // different spec, such as a local path, does not replace it).
 { "plugins": [
-  { "package": "opencode-goal-plugin@0.11.4", "options": { "sessionTitleStatus": true } }
+  { "package": "opencode-goal-plugin@0.11.5", "options": { "sessionTitleStatus": true } }
 ] }
 ```
 
 Plugins that *do* ship a TUI component are registered in a second file whose
 location differs between OpenCode lines, and those formats must not be mixed.
 That distinction does not apply here — including for the
-[status indicator](../README.md#status-indicator), which reaches the TUI through
+[status indicator](reference.md#session-title-status), which reaches the TUI through
 the session title rather than through a TUI plugin.
 
 ## Versioning

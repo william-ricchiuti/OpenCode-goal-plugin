@@ -8,8 +8,11 @@ artifact after all checks pass.
 
 1. Start from a clean branch based on `main`.
 2. Update the version in `package.json` and `package-lock.json` together, and
-   every pinned `opencode-goal-plugin@X.Y.Z` in `README.md`, `docs/compatibility.md`,
-   `examples/opencode.json` and `examples/opencode.v2.json` (OpenCode does not
+   every pinned `opencode-goal-plugin@X.Y.Z` in `README.md`, `docs/reference.md`,
+   `docs/compatibility.md`, `index.d.ts`, `examples/opencode.json` and
+   `examples/opencode.v2.json`. Also update the tarball name and the version in
+   the introduction of `docs/reference.md`, and the version example in
+   `.github/ISSUE_TEMPLATE/bug_report.md` (OpenCode does not
    reliably refresh an unpinned plugin, so the docs must show a pin; `git grep -n
    'opencode-goal-plugin@'` finds them all).
 3. Move relevant entries from `Unreleased` into a dated changelog section.
@@ -18,7 +21,9 @@ artifact after all checks pass.
 
 `release:check` runs the unit and coverage suites, consumer type compilation,
 critical mutation contract, behavior benchmark, source and installed-artifact
-smoke tests, clean-install default tool registration, and package-content check.
+smoke tests, clean-install default tool registration, `npm audit`, and the
+package-content check. It installs packages and queries npm, so it needs a network
+connection.
 
 ## Publish
 

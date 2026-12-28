@@ -23,7 +23,7 @@ Relevant security-sensitive areas include:
 - prompt-injection resistance for goal text
 - unexpected auto-continuation behavior
 - incorrect command or hook handling across OpenCode versions
-- leakage of goal text through logs or status output
+- leakage of goal text through logs or status output (audit and lifecycle messages leave goal text out of OpenCode's log; saved state and the event log contain it)
 - malformed persisted state causing stale or unexpected goal recovery
 
 ## Threat Model and Trust Boundaries
@@ -38,11 +38,11 @@ The following inputs are untrusted:
 - persisted state and lifecycle-ledger content
 - repository files and instructions encountered by the agent
 
-The plugin bounds and escapes prompt-control-like goal text, validates public tool inputs, limits completion-claim size, coalesces duplicate idle events, and pauses recovered goals. These controls reduce accidental loops and prompt confusion; they do not turn model output into trusted data or prove that cited evidence is true. By default the plugin only checks that evidence text is present; the independent verifier (`completionAudit`) is off unless you enable it. Enable the independent completion auditor for higher-assurance work and keep its default fail-closed failure policy.
+The plugin bounds and escapes prompt-control-like goal text, validates public tool inputs, limits completion-claim size, coalesces duplicate idle events, and pauses recovered goals. An agent cannot start a goal from a subagent session, resume a goal that the user stopped or that reached a limit, or keep claiming completion after three rejected claims in a row. These controls reduce accidental loops and prompt confusion; they do not turn model output into trusted data or prove that cited evidence is true. By default the plugin only checks that evidence text is present; the independent verifier (`completionAudit`) is off unless you enable it. Enable the independent completion auditor for higher-assurance work and keep its default fail-closed failure policy.
 
 ## Data Stored and Exposed
 
-Persistence may contain objectives, criteria, constraints, assistant checkpoints, lifecycle events, blockers, completion evidence, changed-file names, and commands reported by the agent. Files are created with owner-only permissions where the platform supports POSIX modes, but filesystem permissions do not provide encryption at rest. State is project-local by default and is not intentionally uploaded by this plugin; the configured model/provider still receives prompt context through OpenCode. The lifecycle ledger rotates at a finite size and retention count, but retained generations still contain sensitive task text until they are rotated out or deleted.
+Saved state may contain objectives, criteria, constraints, assistant checkpoints, lifecycle events, blockers, completion evidence, changed-file names, and commands reported by the agent. Files are created with owner-only permissions where the platform supports POSIX modes, but filesystem permissions do not provide encryption at rest. State is project-local by default, in `.opencode/goals/`. When the plugin creates that folder it adds a `.gitignore` so that the files are not committed by accident; it does not add one to a folder that already exists or to a custom `stateFilePath`. State is not intentionally uploaded by this plugin; the configured model/provider still receives prompt context through OpenCode. The lifecycle ledger rotates at a finite size and retention count, but retained generations still contain sensitive task text until they are rotated out or deleted.
 
 Status and history are session-scoped. The plugin intentionally avoids a process-wide diagnostic dump because a long-running OpenCode host may serve multiple projects or sessions. Before sharing logs or persistence files, remove secrets, proprietary text, usernames, absolute paths, and provider identifiers.
 
